@@ -67,6 +67,9 @@ VERIFIED_APP="$VERIFIED_PACKAGE/drem.app"
 
 for required in \
     "$VERIFIED_APP" \
+    "$VERIFIED_APP/Contents/Resources/Agents/codex.png" \
+    "$VERIFIED_APP/Contents/Resources/Agents/claudecode.png" \
+    "$VERIFIED_APP/Contents/Resources/Agents/LICENSE.txt" \
     "$VERIFIED_PACKAGE/install-hooks.py" \
     "$VERIFIED_PACKAGE/README.txt" \
     "$VERIFIED_PACKAGE/LICENSE" \

@@ -34,6 +34,44 @@ struct AgentKeepAwakeTests {
     }
 
     @Test
+    func adjustingManualDurationKeepsSessionAndIgnoresStaleDeadlines() throws {
+        let (defaults, suite) = preferences()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(15, forKey: KeepAwakeDefaultsKey.defaultDuration)
+        let manager = KeepAwakeManager(defaults: defaults, monitorSystem: false,
+            clamshellWrite: { _, completion in completion(true) }, clamshellRestoreSync: { true },
+            clamshellConfigured: true, batterySnapshot: { nil })
+        defer { manager.deactivate(reason: .quit) }
+        manager.recoverIfNeeded()
+        manager.changeManualDuration(minutes: 30)
+        #expect(!manager.isActive)
+        manager.activate(minutes: 15, trigger: .manual)
+        manager.changeManualDuration(minutes: 240)
+        let end = try #require(manager.endDate)
+        #expect(abs(end.timeIntervalSinceNow - 14400) < 2)
+        #expect(manager.manualDurationMinutes == 240)
+        #expect(defaults.integer(forKey: KeepAwakeDefaultsKey.defaultDuration) == 15)
+        manager.changeManualDuration(minutes: -1)
+        #expect(manager.endDate == end)
+        manager.changeManualDuration(minutes: 0)
+        #expect(manager.isActive && manager.endDate == nil)
+        manager.changeManualDuration(minutes: 60)
+        #expect(manager.endDate != nil)
+        manager.agentActivityDidChange(hasWorkingAgent: true)
+        manager.whileAgentsWork = true
+        let previous = try #require(manager.endDate)
+        manager.changeManualDuration(minutes: 30)
+        let current = try #require(manager.endDate)
+        manager.timerFired(deadline: previous)
+        #expect(manager.sessionTrigger == .manual)
+        #expect(manager.endDate == current && manager.manualDurationMinutes == 30)
+        manager.agentActivityDidChange(hasWorkingAgent: false)
+        #expect(manager.isActive && manager.endDate == current)
+        manager.timerFired(deadline: current)
+        #expect(!manager.isActive)
+    }
+
+    @Test
     func testAgentLifecycleAndDisableSwitch() async {
         let (defaults, suite) = preferences()
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -128,7 +166,7 @@ struct AgentKeepAwakeTests {
     }
 
     @Test(arguments: [0, 15])
-    func testAgentModeTakesOverAnExistingManualSession(minutes: Int) async {
+    func testAgentModePreservesAnExistingManualSession(minutes: Int) async {
         let (defaults, suite) = preferences()
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(true, forKey: KeepAwakeDefaultsKey.clamshellPreferred)
@@ -140,20 +178,21 @@ struct AgentKeepAwakeTests {
         manager.recoverIfNeeded()
         manager.activate(minutes: minutes, trigger: .manual)
         await writes.finish()
+        let deadline = manager.endDate
         manager.agentActivityDidChange(hasWorkingAgent: true)
         manager.whileAgentsWork = true
-        #expect(manager.sessionTrigger == .automation)
-        #expect(manager.endDate == nil, "The old manual timer no longer controls agent work")
+        #expect(manager.sessionTrigger == .manual)
+        #expect(manager.endDate == deadline)
         #expect(manager.activeAutomationConditions == [.agents])
-        #expect(writes.values == [true], "Taking ownership must not briefly drop lid protection")
-
+        #expect(writes.values == [true])
         manager.agentActivityDidChange(hasWorkingAgent: false)
-        #expect(!manager.isActive, "The final task releases even an earlier indefinite manual session")
-        #expect(manager.sessionTrigger == nil)
-        #expect(manager.endDate == nil)
+        #expect(manager.isActive && manager.endDate == deadline)
+        #expect(manager.manualDurationMinutes == minutes)
+        #expect(manager.activeAutomationConditions.isEmpty)
+        #expect(writes.values == [true])
+        manager.finishManualSession()
+        #expect(!manager.isActive)
         #expect(writes.values == [true, false])
-        // Always clean up real IOKit assertions, including on the expected red run.
-        if manager.isActive { manager.deactivate(reason: .manual) }
         await writes.finish()
         #expect(!manager.clamshellActive)
         #expect(!defaults.bool(forKey: KeepAwakeDefaultsKey.sleepDisabledFlag))
@@ -162,48 +201,91 @@ struct AgentKeepAwakeTests {
     }
 
     @Test
-    func testIdleAgentModeStopsManualAndRejectsManualEntryPoints() async {
+    func testTimerCanStartDuringWorkAndHandBackToAgentWithoutLidToggle() async throws {
         let (defaults, suite) = preferences()
         defer { defaults.removePersistentDomain(forName: suite) }
-        defaults.set(true, forKey: KeepAwakeDefaultsKey.autoStart)
-        defaults.set(true, forKey: KeepAwakeDefaultsKey.clamshellPreferred)
         let writes = LidWrites()
         let manager = KeepAwakeManager(
             defaults: defaults, monitorSystem: false, clamshellWrite: writes.write,
             clamshellConfigured: true, batterySnapshot: { nil }
         )
         manager.recoverIfNeeded()
-        manager.activate(minutes: 0, trigger: .manual)
-        await writes.finish()
         manager.whileAgentsWork = true
-        #expect(!manager.isActive)
-        await writes.finish()
-
-        manager.activateOnLaunchIfNeeded()
-        manager.activate(minutes: 15)
-        manager.toggle()
-        manager.syncWithPreferences()
-        #expect(!manager.isActive, "Launch, menu and hotkey cannot bypass idle agent mode")
-        #expect(manager.endDate == nil)
-        #expect(writes.values == [true, false])
-
+        manager.activate(minutes: 15, trigger: .manual)
+        #expect(manager.isActive && manager.endDate != nil)
+        manager.finishManualSession()
+        #expect(!manager.isActive && manager.whileAgentsWork)
         manager.agentActivityDidChange(hasWorkingAgent: true)
         await writes.finish()
-        manager.activate(minutes: 15)
+        manager.activate(minutes: 15, trigger: .manual)
+        let old = try #require(manager.endDate)
         manager.extend(minutes: 15)
-        #expect(manager.sessionTrigger == .automation)
-        #expect(manager.endDate == nil)
-        manager.toggle()
-        await writes.finish()
-        manager.toggle()
-        await writes.finish()
-        #expect(manager.isActive, "Manual resume while working still belongs to the agent")
-        #expect(manager.sessionTrigger == .automation)
+        manager.timerFired(deadline: old)
+        let extended = try #require(manager.endDate)
+        #expect(extended.timeIntervalSince(old) == 900)
+        manager.timerFired(deadline: extended)
+        #expect(manager.isActive && manager.sessionTrigger == .automation)
+        #expect(manager.endDate == nil && manager.manualDurationMinutes == nil)
+        #expect(writes.values == [true])
         manager.agentActivityDidChange(hasWorkingAgent: false)
         #expect(!manager.isActive)
         await writes.finish()
+        #expect(writes.values == [true, false])
+    }
+
+    @Test
+    func cancelTimerAndRestartWhileLockedDoesNotInterruptAnAgent() async throws {
+        let (defaults, suite) = preferences()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: KeepAwakeDefaultsKey.pauseWhenLocked)
+        let writes = LidWrites()
+        let manager = KeepAwakeManager(defaults: defaults, monitorSystem: false, clamshellWrite: writes.write,
+                                       clamshellConfigured: true, batterySnapshot: { nil })
+        manager.recoverIfNeeded()
+        manager.whileAgentsWork = true
+        manager.agentActivityDidChange(hasWorkingAgent: true)
+        await writes.finish()
+        manager.activate(minutes: 15, trigger: .manual)
+        let cancelled = try #require(manager.endDate)
+        manager.finishManualSession()
+        #expect(manager.isActive && manager.endDate == nil)
+        #expect(manager.sessionTrigger == .automation && manager.clamshellActive)
+        manager.activate(minutes: 60, trigger: .manual)
+        let deadline = try #require(manager.endDate)
+        manager.timerFired(deadline: cancelled)
+        manager.screenLockStateDidChange(locked: true)
+        #expect(!manager.isPausedForScreenLock && manager.endDate == deadline)
+        #expect(writes.values == [true])
+        manager.agentActivityDidChange(hasWorkingAgent: false)
+        await writes.finish()
+        #expect(manager.isPausedForScreenLock && manager.endDate == deadline)
+        #expect(!manager.isKeepingAwake)
+        manager.screenLockStateDidChange(locked: false)
+        #expect(manager.isActive && !manager.isPausedForScreenLock && manager.endDate == deadline)
+        #expect(manager.isKeepingAwake)
+        manager.timerFired(deadline: deadline)
+        #expect(!manager.isActive && writes.values == [true, false])
+    }
+
+    @Test
+    func turningOffAgentsKeepsManualDeadlineButReleasesAgentLidDemand() async throws {
+        let (defaults, suite) = preferences()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let writes = LidWrites()
+        let manager = KeepAwakeManager(defaults: defaults, monitorSystem: false, clamshellWrite: writes.write,
+                                       clamshellConfigured: true, batterySnapshot: { nil })
+        manager.recoverIfNeeded()
+        manager.whileAgentsWork = true
+        manager.agentActivityDidChange(hasWorkingAgent: true)
+        await writes.finish()
+        manager.activate(minutes: 60, trigger: .manual)
+        let deadline = try #require(manager.endDate)
         manager.whileAgentsWork = false
-        #expect(!manager.isActive, "Disabling the mode must not resurrect an old manual session")
+        await writes.finish()
+        #expect(manager.endDate == deadline && manager.isActive)
+        #expect(!manager.clamshellActive)
+        manager.timerFired(deadline: deadline)
+        #expect(!manager.isActive)
     }
 
     @Test
@@ -262,8 +344,8 @@ struct AgentKeepAwakeTests {
         #expect(matches == (working ? [.agents] : []))
     }
 
-    @Test
-    func testLockDoesNotInterruptAgentAndBatteryProtectionStillStopsIt() async {
+    @Test(arguments: [false, true])
+    func testLockDoesNotInterruptAgentAndBatteryProtectionStillStopsIt(withTimer: Bool) async {
         let (defaults, suite) = preferences()
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(true, forKey: KeepAwakeDefaultsKey.pauseWhenLocked)
@@ -280,9 +362,10 @@ struct AgentKeepAwakeTests {
         #expect(manager.isActive)
         #expect(!manager.isPausedForScreenLock)
         await writes.finish()
+        if withTimer { manager.activate(minutes: 15, trigger: .manual) }
         battery = KeepAwakeBatteryInfo(percent: 10, isCharging: false, isOnBattery: true)
         manager.syncWithPreferences()
-        #expect(!manager.isActive, "Battery protection outranks agent work")
+        #expect(!manager.isActive && manager.endDate == nil, "Battery protection outranks both wake reasons")
         await writes.finish()
         manager.syncWithPreferences()
         #expect(!manager.isActive, "Battery cutoff cannot immediately restart automation")

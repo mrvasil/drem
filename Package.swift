@@ -19,7 +19,7 @@ let package = Package(
         .testTarget(name: "DremTests", dependencies: ["Drem", "DremCore", "DremBrand"]),
         .executableTarget(
             name: "Drem",
-            dependencies: ["DremCore", "DremBrand"]
+            dependencies: ["DremCore", "DremBrand"], resources: [.copy("Agents")]
         ),
         .executableTarget(
             name: "DremCLI",

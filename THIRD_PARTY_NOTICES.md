@@ -14,3 +14,12 @@ clamshell permission handling, timers and shortcuts to this standalone applicati
 Local changes add agent-driven ownership, asynchronous recovery, isolated tests
 and built-in display brightness restoration. This is a modified distribution,
 not the upstream application.
+
+## Agent icons
+
+The Codex and Claude Code marks in `Sources/Drem/Agents` are rasterized from
+`codex.svg` and `claudecode-color.svg` in
+[Lobe Icons](https://github.com/lobehub/lobe-icons), package
+`@lobehub/icons-static-svg` version 1.107.0. The
+[MIT license](Sources/Drem/Agents/LICENSE.txt) is included with the images.
+Trademarks belong to their respective owners.

@@ -25,6 +25,7 @@ final class KeepAwakeManager: ObservableObject {
 
     @Published private(set) var isActive = false
     @Published private(set) var endDate: Date?
+    @Published private(set) var manualDurationMinutes: Int?
     @Published private(set) var sessionTrigger: SessionTrigger?
     @Published private(set) var activeAutomationConditions = Set<KeepAwakeAutomationCondition>()
     @Published private(set) var isPausedForScreenLock = false
@@ -105,6 +106,10 @@ final class KeepAwakeManager: ObservableObject {
     private var isQuitting = false
     private var handlingClamshellFailure = false
     private var preferenceSyncScheduled = false
+
+    /// Reflect the system assertion, including when a session is paused or
+    /// an automation rule is armed but waiting for work.
+    var isKeepingAwake: Bool { assertions.hasSystemAssertion }
 
     var agentRequiresWake: Bool {
         KeepAwakeAgentPolicy.requiresWake(
@@ -201,6 +206,9 @@ final class KeepAwakeManager: ObservableObject {
                 automationSuppressedUntilConditionsClear = true
             }
             deactivate(reason: .manual)
+        } else if whileAgentsWork && hasWorkingAgent && automationSuppressedUntilConditionsClear {
+            automationSuppressedUntilConditionsClear = false
+            evaluateAutomation()
         } else {
             activate(minutes: KeepAwakePolicy.sanitizedDuration(
                 self.defaults.integer(forKey: KeepAwakeDefaultsKey.defaultDuration)
@@ -210,12 +218,12 @@ final class KeepAwakeManager: ObservableObject {
 
     func activate(minutes: Int) {
         automationSuppressedUntilConditionsClear = false
-        if !whileAgentsWork { KeepAwakeNotifier.requestPermissionIfNeeded() }
+        if minutes > 0 { KeepAwakeNotifier.requestPermissionIfNeeded() }
         activate(minutes: minutes, trigger: .manual)
     }
 
     func activateOnLaunchIfNeeded() {
-        guard self.defaults.bool(forKey: KeepAwakeDefaultsKey.autoStart), !isActive else {
+        guard !whileAgentsWork, self.defaults.bool(forKey: KeepAwakeDefaultsKey.autoStart), !isActive else {
             return
         }
         activate(
@@ -224,6 +232,18 @@ final class KeepAwakeManager: ObservableObject {
             ),
             trigger: .manual
         )
+    }
+
+    /// Changing a live timer never reacquires assertions, resets suppression
+    /// or modifies the default chosen for the next session.
+    func changeManualDuration(minutes: Int) {
+        guard isActive, sessionTrigger == .manual,
+              KeepAwakePolicy.allowedDurations.contains(minutes) else { return }
+        manualDurationMinutes = minutes
+        endTimer?.invalidate()
+        endTimer = nil
+        endDate = minutes > 0 ? Date().addingTimeInterval(TimeInterval(minutes * 60)) : nil
+        if let endDate { scheduleEnd(at: endDate) }
     }
 
     func extend(minutes: Int) {
@@ -249,6 +269,7 @@ final class KeepAwakeManager: ObservableObject {
             || self.defaults.bool(forKey: KeepAwakeDefaultsKey.sleepDisabledFlag) {
             disableClamshell(synchronous: reason == .quit)
         }
+        manualDurationMinutes = nil
         sessionTrigger = nil
         activeAutomationConditions.removeAll()
         isActive = false
@@ -389,12 +410,8 @@ final class KeepAwakeManager: ObservableObject {
 
     func activate(minutes: Int, trigger: SessionTrigger) {
         guard !isQuitting, !recoveryInProgress else { return }
-        // Every manual entry point (switch, hotkey, menu, launch) obeys the
-        // selected agent mode instead of creating a second, indefinite owner.
-        if trigger == .manual, whileAgentsWork {
-            evaluateAutomation()
-            return
-        }
+        // An explicit timer and automatic work are independent reasons to
+        // keep the same assertions. Only the manual reason owns a deadline.
         let duration = KeepAwakePolicy.sanitizedDuration(minutes)
         endTimer?.invalidate()
         endTimer = nil
@@ -402,8 +419,9 @@ final class KeepAwakeManager: ObservableObject {
 
         syncScreenLockMonitoring()
         isPausedForScreenLock = shouldPauseForScreenLock
+        manualDurationMinutes = trigger == .manual ? duration : nil
         sessionTrigger = trigger
-        if trigger == .manual { activeAutomationConditions.removeAll() }
+        if trigger == .manual { activeAutomationConditions = currentMatchingAutomationConditions() }
         isActive = true
 
         if duration > 0 {
@@ -437,6 +455,7 @@ final class KeepAwakeManager: ObservableObject {
                 endTimer?.invalidate()
                 endTimer = nil
                 endDate = nil
+                manualDurationMinutes = nil
                 sessionTrigger = nil
                 activeAutomationConditions.removeAll()
                 isActive = false
@@ -528,7 +547,7 @@ final class KeepAwakeManager: ObservableObject {
 
         isPausedForScreenLock = false
         if let endDate, endDate <= Date() {
-            if !continueAutomaticallyAfterTimerIfNeeded() { deactivate(reason: .timer) }
+            finishManualSession(reason: .timer)
             return
         }
         if sessionTrigger == .automation, currentMatchingAutomationConditions().isEmpty {
@@ -607,13 +626,11 @@ final class KeepAwakeManager: ObservableObject {
         guard recoveryCompleted, !isQuitting else { return }
         let matches = currentMatchingAutomationConditions()
 
-        if whileAgentsWork, sessionTrigger == .manual {
-            // Transfer ownership without briefly releasing assertions or lid
-            // protection. A previous timer must never outlive/control this mode.
-            endTimer?.invalidate()
-            endTimer = nil
-            endDate = nil
-            sessionTrigger = .automation
+        if sessionTrigger == .manual {
+            if activeAutomationConditions != matches { activeAutomationConditions = matches }
+            syncSessionWithScreenLock()
+            syncClamshellDemand()
+            return
         }
 
         if automationSuppressedUntilConditionsClear {
@@ -693,25 +710,30 @@ final class KeepAwakeManager: ObservableObject {
         return battery.percent > limit
     }
 
-    private func continueAutomaticallyAfterTimerIfNeeded() -> Bool {
-        guard sessionTrigger == .manual,
-              !automationSuppressedUntilConditionsClear,
-              automaticSessionAllowedByBatteryProtection() else { return false }
+    /// A timer ending or being cancelled removes only the manual demand.
+    /// Transfer in place so there is no gap in IOKit or closed-lid protection.
+    func finishManualSession(reason: EndReason = .manual) {
+        guard sessionTrigger == .manual else { return }
         let matches = currentMatchingAutomationConditions()
-        guard !matches.isEmpty else { return false }
+        guard !matches.isEmpty, !automationSuppressedUntilConditionsClear,
+              automaticSessionAllowedByBatteryProtection() else {
+            deactivate(reason: reason)
+            return
+        }
         activeAutomationConditions = matches
         activate(minutes: 0, trigger: .automation)
-        return true
+    }
+
+    func timerFired(deadline: Date) {
+        guard endDate == deadline else { return }
+        finishManualSession(reason: .timer)
     }
 
     private func scheduleEnd(at date: Date) {
         endTimer?.invalidate()
         let timer = Timer(fire: date, interval: 0, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                if !self.continueAutomaticallyAfterTimerIfNeeded() {
-                    self.deactivate(reason: .timer)
-                }
+                self?.timerFired(deadline: date)
             }
         }
         RunLoop.main.add(timer, forMode: .common)

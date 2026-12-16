@@ -22,6 +22,7 @@ cp "$ASSET_DIR/DremLogo.png" "$PROJECT_ROOT/Resources/DremLogo.png"
 cp "$BIN_DIR/Drem" "$MACOS_DIR/Drem"
 cp "$BIN_DIR/drem-hook" "$MACOS_DIR/drem-hook"
 cp "$PROJECT_ROOT/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
+ditto "$PROJECT_ROOT/Sources/Drem/Agents" "$CONTENTS_DIR/Resources/Agents"
 
 codesign --force --deep --sign - "$APP_DIR"
 echo "$APP_DIR"

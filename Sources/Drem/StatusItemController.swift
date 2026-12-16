@@ -37,12 +37,15 @@ struct PopoverPresentationGate {
 }
 
 @MainActor
-final class StatusItemController: NSObject, NSPopoverDelegate, NSWindowDelegate {
+final class StatusItemController: NSObject, NSWindowDelegate {
     private let monitor: AgentMonitor
     private let keepAwake: KeepAwakeManager
     private let awayMode: AwayModeController
     private let statusItem: NSStatusItem
-    private let popover = NSPopover()
+    private lazy var panel = StatusWindow(rootView: StatusPanel(
+        presentation: presentation, keepAwake: keepAwake, awayMode: awayMode,
+        openSettings: { [weak self] in self?.showSettings() }
+    ))
     private let presentation: AgentMenuPresentation
     private var popoverPresentationGate = PopoverPresentationGate()
     private var settingsWindow: NSWindow?
@@ -59,7 +62,6 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSWindowDelegate 
 
         configureStatusItem()
         configureApplicationMenu()
-        configurePopover()
         bind()
         refresh()
     }
@@ -83,8 +85,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSWindowDelegate 
 
     private func presentPopover() {
         guard let button = statusItem.button else { return }
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
+        panel.show(below: button)
     }
 
     private func configureStatusItem() {
@@ -97,17 +98,6 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSWindowDelegate 
         button.imagePosition = .imageLeading
         button.imageScaling = .scaleProportionallyDown
         button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-    }
-
-    private func configurePopover() {
-        popover.behavior = .transient
-        // A tray control should feel as immediate as a system menu. Building
-        // the host at launch and skipping the expanding animation keeps the
-        // first click on the same fast path as every later click.
-        popover.animates = false
-        popover.delegate = self
-        popover.contentSize = NSSize(width: 340, height: 300)
-        installPopoverContentIfNeeded()
     }
 
     private func configureApplicationMenu() {
@@ -124,6 +114,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSWindowDelegate 
         appMenu.addItem(settings)
         appMenu.addItem(.separator())
         let quitItem = NSMenuItem(title: "Завершить drem", action: #selector(quit), keyEquivalent: "q")
+        quitItem.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil)
         quitItem.target = self
         appMenu.addItem(quitItem)
         let windowMenu = NSMenu(title: "Окно")
@@ -135,39 +126,22 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSWindowDelegate 
         NSApp.windowsMenu = windowMenu
     }
 
-    private func installPopoverContentIfNeeded() {
-        guard popover.contentViewController == nil else { return }
-        let host = NSHostingController(
-            rootView: StatusPanel(
-                presentation: presentation, keepAwake: keepAwake, awayMode: awayMode,
-                openSettings: { [weak self] in self?.showSettings() },
-                refresh: { [weak self] in self?.refreshAgents() }
-            )
-        )
-        if #available(macOS 13.0, *) {
-            host.sizingOptions = .preferredContentSize
-        }
-        popover.contentViewController = host
-    }
-
-    func popoverDidClose(_ notification: Notification) {
-        // No TimelineViews or repeating UI animations. Keep the small hosted
-        // tree for instant reopening; only meaningful visible state changes.
-    }
-
     @objc private func showSettings() {
         popoverPresentationGate.cancel()
-        popover.performClose(nil)
+        panel.orderOut(nil)
         if settingsWindow == nil {
             let host = NSHostingController(
-                rootView: KeepAwakeSettings(awake: keepAwake, awayMode: awayMode)
+                rootView: KeepAwakeSettings(awake: keepAwake, awayMode: awayMode,
+                    presentation: presentation, refresh: { [weak self] in self?.refreshAgents() })
             )
             let window = NSWindow(contentViewController: host)
             window.title = "Настройки drem"
             window.styleMask = [.titled, .closable, .miniaturizable]
+            window.titleVisibility = .hidden
+            window.toolbarStyle = .unified
             window.isReleasedWhenClosed = false
             window.delegate = self
-            window.setContentSize(NSSize(width: 520, height: 560))
+            window.setContentSize(NSSize(width: 500, height: 642))
             window.center()
             settingsWindow = window
         }
@@ -197,6 +171,12 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSWindowDelegate 
             .sink { [weak self] _ in self?.refresh() }
             .store(in: &cancellables)
 
+        keepAwake.$whileAgentsWork
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refresh() }
+            .store(in: &cancellables)
+
         keepAwake.$endDate
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.refresh() }
@@ -216,14 +196,15 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSWindowDelegate 
 
     @objc private func statusItemClicked() {
         if NSApp.currentEvent?.type == .rightMouseUp {
+            panel.orderOut(nil)
             if UserDefaults.standard.bool(forKey: KeepAwakeDefaultsKey.rightClickToggle) {
                 keepAwake.toggle()
             } else {
                 showContextMenu()
             }
-        } else if popover.isShown {
+        } else if panel.isVisible {
             popoverPresentationGate.cancel()
-            popover.performClose(nil)
+            panel.orderOut(nil)
         } else {
             showPopover()
         }
@@ -238,6 +219,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSWindowDelegate 
             action: #selector(toggleKeepAwake),
             keyEquivalent: ""
         )
+        awakeItem.image = NSImage(systemSymbolName: "cup.and.saucer", accessibilityDescription: nil)
         awakeItem.target = self
         awakeItem.state = keepAwake.isActive ? .on : .off
         menu.addItem(awakeItem)
@@ -247,6 +229,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSWindowDelegate 
             action: #selector(toggleAwayMode),
             keyEquivalent: ""
         )
+        awayItem.image = NSImage(systemSymbolName: "lock", accessibilityDescription: nil)
         awayItem.target = self
         awayItem.state = keepAwake.awayModeEnabled ? .on : .off
         menu.addItem(awayItem)
@@ -267,6 +250,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSWindowDelegate 
             durations.addItem(item)
         }
         let durationItem = NSMenuItem(title: "Включить на…", action: nil, keyEquivalent: "")
+        durationItem.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
         durationItem.submenu = durations
         menu.addItem(durationItem)
 
@@ -276,6 +260,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSWindowDelegate 
             action: #selector(openPopover),
             keyEquivalent: ""
         )
+        openItem.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
         openItem.target = self
         menu.addItem(openItem)
         let refreshItem = NSMenuItem(
@@ -283,10 +268,12 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSWindowDelegate 
             action: #selector(refreshAgents),
             keyEquivalent: ""
         )
+        refreshItem.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
         refreshItem.target = self
         menu.addItem(refreshItem)
 
         let settingsItem = NSMenuItem(title: "Настройки…", action: #selector(showSettings), keyEquivalent: ",")
+        settingsItem.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
         settingsItem.target = self
         menu.addItem(settingsItem)
 
@@ -296,6 +283,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSWindowDelegate 
             action: #selector(quit),
             keyEquivalent: "q"
         )
+        quitItem.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil)
         quitItem.target = self
         menu.addItem(quitItem)
 
@@ -331,7 +319,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSWindowDelegate 
     private func refresh() {
         guard let button = statusItem.button else { return }
 
-        let keepsAwake = keepAwake.isActive && !keepAwake.isPausedForScreenLock
+        let keepsAwake = keepAwake.isKeepingAwake
         if iconKeepsAwake != keepsAwake {
             button.image = DremMark.menuImage(tint: keepsAwake ? DremMark.batteryYellow : nil)
             iconKeepsAwake = keepsAwake
@@ -357,7 +345,8 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSWindowDelegate 
             lines.append("Удержание сна приостановлено")
         } else if keepAwake.isActive {
             if let end = keepAwake.endDate {
-                lines.append("Mac не уснёт до \(end.formatted(date: .omitted, time: .shortened))")
+                lines.append("Таймер до \(end.formatted(date: .omitted, time: .shortened))")
+                if keepAwake.whileAgentsWork { lines.append("После таймера — пока работают агенты") }
             } else {
                 lines.append(keepAwake.sessionTrigger == .automation
                     ? "Mac не уснёт, пока действует автоматический режим"

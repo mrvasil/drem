@@ -98,6 +98,61 @@ struct AgentActivityTests {
     }
 
     @Test
+    func lastBackgroundChildControlsTheSameKernelAssertions() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let directory = home.appendingPathComponent(".codex/sessions")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let logs = ["parent", "child"].map { directory.appendingPathComponent($0 + ".jsonl") }
+        func write(_ log: URL, _ event: String) throws {
+            let id = log.deletingPathExtension().lastPathComponent
+            let source = id == "child" ? #"{"subagent":{"thread_spawn":{"parent_thread_id":"parent"}}}"# : #""cli""#
+            try Data("""
+            {"type":"session_meta","payload":{"id":"\(id)","cwd":"/demo","source":\(source)}}
+            {"type":"event_msg","payload":{"type":"\(event)"}}
+
+            """.utf8).write(to: log, options: .atomic)
+        }
+        for file in logs { try write(file, "task_started") }
+        let process = DetectedAgentProcess(id: 9991, parentPID: 1, kind: .codex, elapsed: "01:00", state: "S",
+            command: "codex", openTranscriptPaths: logs.map(\.path), isAppServer: true)
+        let engine = LiveActivityEngine(homeDirectory: home)
+        let suite = "DremChild.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: KeepAwakeDefaultsKey.allowDisplaySleep)
+        var lidWrites: [Bool] = []
+        let manager = KeepAwakeManager(defaults: defaults, monitorSystem: false,
+            clamshellWrite: { enabled, completion in lidWrites.append(enabled); completion(true) },
+            clamshellRestoreSync: { true }, clamshellConfigured: true, batterySnapshot: { nil })
+        defer { manager.deactivate(reason: .quit) }
+        manager.recoverIfNeeded()
+        let both = await engine.reconcile(processes: [process]).snapshot
+        #expect(both.workingCount == 2)
+        manager.agentActivityDidChange(hasWorkingAgent: both.hasWorkingAgent)
+        // Other tests own assertions in this same process. Take both samples
+        // in one MainActor turn, with no suspension between the two.
+        let before = try kernelAssertionIDs()
+        manager.whileAgentsWork = true
+        let owned = try kernelAssertionIDs().subtracting(before)
+        #expect(owned.count == 2)
+        await drainMainQueue()
+        try write(logs[0], "task_complete")
+        let child = await engine.handleFileEvents([logs[0].path]).snapshot
+        #expect(child.status(for: .codex).workingSessions.map(\.id) == ["child"])
+        manager.agentActivityDidChange(hasWorkingAgent: child.hasWorkingAgent)
+        #expect(owned.isSubset(of: try kernelAssertionIDs()))
+        #expect(lidWrites == [true])
+        try write(logs[1], "turn_aborted")
+        let done = await engine.recheckTrackedTranscripts().snapshot
+        manager.agentActivityDidChange(hasWorkingAgent: done.hasWorkingAgent)
+        await drainMainQueue()
+        #expect(!manager.isActive)
+        #expect(owned.isDisjoint(with: try kernelAssertionIDs()))
+        #expect(lidWrites == [true, false])
+    }
+
+    @Test
     func fileEventsDetectTaskStartAndCompletionDespiteAnOldIdleHook() async throws {
         let home = FileManager.default.temporaryDirectory
             .appendingPathComponent("Drem-Events-\(UUID().uuidString)", isDirectory: true)
@@ -137,7 +192,7 @@ struct AgentActivityTests {
         defer { manager.deactivate(reason: .quit) }
         manager.recoverIfNeeded()
         let previousAssertions = try kernelAssertionIDs()
-        manager.activate(minutes: 0, trigger: .manual)
+        manager.activate(minutes: 15, trigger: .manual)
         let ownedAssertions = try kernelAssertionIDs().subtracting(previousAssertions)
         #expect(ownedAssertions.count == 2, "Real system and display assertions were created")
         await drainMainQueue()
@@ -163,6 +218,9 @@ struct AgentActivityTests {
         #expect(started.snapshot.status(for: .codex).workingSessions.first?.id == "event-session")
         manager.agentActivityDidChange(hasWorkingAgent: started.snapshot.hasWorkingAgent)
         manager.whileAgentsWork = true
+        #expect(manager.activeAutomationConditions == [.agents])
+        let manualDeadline = try #require(manager.endDate)
+        manager.timerFired(deadline: manualDeadline)
         #expect(manager.sessionTrigger == .automation)
         #expect(ownedAssertions.isSubset(of: try kernelAssertionIDs()), "Ownership transfer keeps the same kernel assertions")
 
