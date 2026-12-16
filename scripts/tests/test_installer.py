@@ -35,7 +35,7 @@ class InstallerTests(unittest.TestCase):
     def test_new_install_uses_drem_and_private_permissions(self):
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stderr)
-        for path, count in [(self.codex, 7), (self.claude, 7)]:
+        for path, count in [(self.codex, 7), (self.claude, 9)]:
             data = json.loads(path.read_text())
             self.assertEqual(len(data["hooks"]), count)
             self.assertIn("PreCompact", data["hooks"])
@@ -51,6 +51,8 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn("PermissionRequest", codex)
         self.assertNotIn("PermissionRequest", claude)
         self.assertNotIn("Notification", claude)
+        self.assertIn("SubagentStart", claude)
+        self.assertIn("SubagentStop", claude)
         self.assertNotIn("PreToolUse", claude)
         self.assertNotIn("PostToolUse", claude)
 
@@ -88,6 +90,8 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.run_installer().returncode, 0)
         self.assertEqual(json.loads(self.codex.read_text()), first)
         self.assertEqual(json.loads(self.claude.read_text()), first_claude)
+        self.assertFalse(list(self.codex.parent.glob("hooks.json.drem-backup-*")))
+        self.assertFalse(list(self.claude.parent.glob("settings.json.drem-backup-*")))
 
     def test_upgrade_removes_old_notifications_and_preserves_unrelated_handlers(self):
         original = {"hooks": {"Notification": [{"matcher": "idle_prompt", "hooks": [

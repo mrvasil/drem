@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+from copy import deepcopy
 import json
 import os
 import shutil
@@ -124,6 +125,7 @@ def atomic_write(path: Path, data: dict, original_mode: int | None) -> None:
 
 def install(path: Path, provider: str, events: list[str]) -> None:
     data = load(path)
+    previous = deepcopy(data)
     hooks = data.setdefault("hooks", {})
     if not isinstance(hooks, dict):
         raise ValueError(f"{path}: hooks must be an object")
@@ -131,6 +133,9 @@ def install(path: Path, provider: str, events: list[str]) -> None:
     for event in events:
         add_event(hooks, event, provider)
 
+    if data == previous:
+        print(f"unchanged: {path}")
+        return
     original_mode = path.stat().st_mode & 0o777 if path.exists() else None
     saved = backup(path)
     atomic_write(path, data, original_mode)
@@ -152,7 +157,7 @@ def main() -> int:
     install(
         INSTALL_HOME / ".claude/settings.json",
         "claude",
-        ["SessionStart", "UserPromptSubmit", "PreCompact", "PostCompact", "Stop", "StopFailure", "SessionEnd"],
+        ["SessionStart", "UserPromptSubmit", "PreCompact", "PostCompact", "SubagentStart", "SubagentStop", "Stop", "StopFailure", "SessionEnd"],
     )
     return 0
 

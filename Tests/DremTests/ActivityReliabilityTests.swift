@@ -45,6 +45,19 @@ struct ActivityReliabilityTests {
         #expect(scanner.consume(url: log, kind: .codex)?.session.state == .idle)
     }
 
+    @Test func aGrowingRewriteWithRestoredMtimeReplacesEarlierEvidence() throws {
+        let home = try home(); defer { try? FileManager.default.removeItem(at: home) }
+        let log = home.appendingPathComponent(".codex/sessions/reliable.jsonl")
+        try transcript("task_started").write(to: log)
+        let mtime = Date(timeIntervalSince1970: 1_767_225_600)
+        try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: log.path)
+        let scanner = IncrementalTranscriptScanner()
+        #expect(scanner.consume(url: log, kind: .codex)?.session.state == .working)
+        try (transcript("task_complete") + Data(repeating: 0x20, count: 100)).write(to: log)
+        try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: log.path)
+        #expect(scanner.consume(url: log, kind: .codex)?.session.state == .idle)
+    }
+
     @Test func deletedTranscriptCannotLeaveCachedWork() async throws {
         let home = try home(); defer { try? FileManager.default.removeItem(at: home) }
         let log = home.appendingPathComponent(".codex/sessions/reliable.jsonl")

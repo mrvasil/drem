@@ -3,26 +3,65 @@ import Foundation
 public struct IncrementalTranscriptResult: Sendable {
     public let session: AgentSessionActivity
     public let workingDirectory: String
+    /// Newly consumed bytes, excluding the small overlap used to validate an append.
     public let bytesRead: Int
     public let wasIncremental: Bool
 }
 
 public final class IncrementalTranscriptScanner: @unchecked Sendable {
-    private struct Metadata {
-        let sessionID: String
-        let cwd: String
-    }
-
     private struct Cursor {
-        var offset: UInt64
         var fingerprint: FileFingerprint
-        var remainder: Data
-        let metadata: Metadata
-        var state: AgentActivity
+        let metadata: TranscriptMetadata
+        var turn: TranscriptTurn
         var activityAt: Date
-        // Codex can flush turn_context before the first reasoning/tool event.
-        // Preserve that semantic boundary across separate vnode batches.
-        var acceptsWorkAfterBoundary: Bool
+        var overlap = Data()
+        var remainder = Data()
+        var skippingLine = false
+
+        mutating func consume(_ bytes: Data, modified: Date, maxLine: Int) {
+            let before = turn.evidenceCount
+            var start = bytes.startIndex
+            while start < bytes.endIndex {
+                let newline = bytes[start...].firstIndex(of: 0x0A)
+                let end = newline ?? bytes.endIndex
+                if !skippingLine {
+                    if remainder.count + end - start > maxLine {
+                        skippingLine = true
+                        remainder = Data()
+                    } else if end > start {
+                        remainder.append(bytes[start..<end])
+                    }
+                }
+                guard let newline else { break }
+                if !skippingLine, !remainder.isEmpty {
+                    _ = autoreleasepool { turn.consume(remainder) }
+                }
+                skippingLine = false
+                remainder = Data()
+                start = bytes.index(after: newline)
+            }
+            if turn.evidenceCount != before {
+                activityAt = ActivityTimestamp.parse(turn.timestamp) ?? modified
+            }
+        }
+
+        mutating func finish(modified: Date) {
+            // Some producers flush a valid final record without a line terminator.
+            guard !skippingLine, remainder.last == 0x7D || remainder.last == 0x0D || remainder.last == 0x20 else { return }
+            let before = turn.evidenceCount
+            if turn.consume(remainder) { remainder = Data() }
+            if turn.evidenceCount != before { activityAt = ActivityTimestamp.parse(turn.timestamp) ?? modified }
+        }
+
+        func result(bytes: Int, incremental: Bool) -> IncrementalTranscriptResult? {
+            guard turn.state != nil || turn.boundary else { return nil }
+            let cwd = URL(fileURLWithPath: metadata.cwd).standardizedFileURL
+            let session = AgentSessionActivity(id: metadata.sessionID, kind: turn.kind,
+                state: turn.state ?? .idle, updatedAt: activityAt, projectName: cwd.lastPathComponent,
+                processID: nil, source: .transcript, agentName: metadata.agentName, turnID: turn.id, phase: turn.phase)
+            return IncrementalTranscriptResult(session: session, workingDirectory: cwd.path,
+                                               bytesRead: bytes, wasIncremental: incremental)
+        }
     }
 
     private let tailLimit: Int
@@ -30,243 +69,107 @@ public final class IncrementalTranscriptScanner: @unchecked Sendable {
     private let lock = NSLock()
 
     public init(tailLimit: Int = 4 * 1_024 * 1_024) {
-        self.tailLimit = tailLimit
+        self.tailLimit = max(1, tailLimit)
     }
 
     public func consume(url: URL, kind: AgentKind, hooks: [HookStateRecord] = []) -> IncrementalTranscriptResult? {
+        consume(url: url, kind: kind, hooks: hooks, metadata: nil)
+    }
+
+    func metadata(for url: URL, kind: AgentKind) -> TranscriptMetadata? {
         lock.lock()
         defer { lock.unlock() }
+        let path = url.standardizedFileURL.path
+        if let cursor = cursors[path], cursor.turn.kind == kind, cursor.fingerprint == FileFingerprint(path: path) {
+            return cursor.metadata
+        }
+        return TranscriptMetadata.read(from: url, kind: kind)
+    }
 
+    func consume(url: URL, kind: AgentKind, hooks: [HookStateRecord], metadata: TranscriptMetadata?) -> IncrementalTranscriptResult? {
+        lock.lock()
+        defer { lock.unlock() }
         let path = url.standardizedFileURL.path
         guard let fingerprint = FileFingerprint(path: path) else {
             cursors.removeValue(forKey: path)
             return nil
         }
+        func compaction(_ id: String) -> Date? {
+            hooks.first { $0.kind == kind && $0.sessionID == id }?.compactionStartedAt
+        }
 
         let size = fingerprint.size
-        let modifiedAt = fingerprint.modified
-
-        if var cursor = cursors[path], fingerprint.identity == cursor.fingerprint.identity,
-           size >= cursor.offset, size - cursor.offset <= UInt64(tailLimit),
-           size != cursor.offset || fingerprint == cursor.fingerprint {
-            if size == cursor.offset {
-                return makeResult(
-                    metadata: cursor.metadata, kind: kind, state: cursor.state,
-                    updatedAt: cursor.activityAt, bytesRead: 0, wasIncremental: true
-                )
-            }
-            guard let appended = read(url: url, from: cursor.offset, count: size - cursor.offset) else { return nil }
-            let bytesRead = appended.count
-            cursor.offset += UInt64(bytesRead)
-            cursor.fingerprint = fingerprint
-
-            let combined = cursor.remainder + appended
-            let split = completeJSONLines(in: combined)
-            cursor.remainder = split.remainder
-
-            if !split.text.isEmpty {
-                let objects = JSONObjects.lines(in: split.text)
-                let evidence = classify(
-                    objects,
-                    kind: kind,
-                    previousState: cursor.state,
-                    acceptsWorkAfterBoundary: &cursor.acceptsWorkAfterBoundary,
-                    compactingSince: hooks.first {
-                        $0.kind == kind && $0.sessionID == cursor.metadata.sessionID
-                    }?.compactionStartedAt
-                )
-                if let evidence {
-                    cursor.state = evidence.state
-                    cursor.activityAt = evidence.timestamp ?? modifiedAt
-                }
-            }
-            cursors[path] = cursor
-
-            return makeResult(
-                metadata: cursor.metadata,
-                kind: kind,
-                state: cursor.state,
-                updatedAt: cursor.activityAt,
-                bytesRead: bytesRead,
-                wasIncremental: true
-            )
+        var previous = cursors[path]
+        let compatible = previous.map { cursor in
+            cursor.turn.kind == kind && cursor.fingerprint.identity == fingerprint.identity
+                && cursor.turn.compactingSince == compaction(cursor.metadata.sessionID)
+        } ?? false
+        if compatible, let previous, previous.fingerprint == fingerprint {
+            return previous.result(bytes: 0, incremental: true)
         }
 
-        guard let metadata = metadata(for: url, kind: kind),
-              let initial = readTail(url: url, size: size) else {
-            return nil
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var offset: UInt64
+        var cursor: Cursor
+        let incremental: Bool
+        if compatible, let previous, size > previous.fingerprint.size,
+           size - previous.fingerprint.size <= UInt64(tailLimit),
+           (metadata == nil || metadata == previous.metadata), fingerprint.modified > previous.fingerprint.modified,
+           matchesOverlap(previous, handle: handle) {
+            cursor = previous
+            offset = previous.fingerprint.size
+            incremental = true
+        } else {
+            cursors.removeValue(forKey: path)
+            guard let meta = metadata ?? TranscriptMetadata.read(from: url, kind: kind) else { return nil }
+            let turn = TranscriptTurn(kind: kind, compactingSince: compaction(meta.sessionID),
+                                      firstOwnOrdinal: meta.firstOwnOrdinal)
+            cursor = Cursor(fingerprint: fingerprint, metadata: meta, turn: turn, activityAt: fingerprint.modified)
+            offset = size > UInt64(tailLimit) ? size - UInt64(tailLimit) : 0
+            // A failed overlap check already advanced this handle.
+            do {
+                try handle.seek(toOffset: offset == 0 ? 0 : offset - 1)
+                if offset > 0 { cursor.skippingLine = try handle.read(upToCount: 1)?.first != 0x0A }
+            } catch { return nil }
+            incremental = false
         }
-        var acceptsWorkAfterBoundary = false
-        let objects = JSONObjects.lines(in: initial.text)
-        let evidence = classify(
-            objects,
-            kind: kind,
-            previousState: nil,
-            acceptsWorkAfterBoundary: &acceptsWorkAfterBoundary,
-            compactingSince: hooks.first {
-                $0.kind == kind && $0.sessionID == metadata.sessionID
-            }?.compactionStartedAt
-        )
-        guard evidence != nil || acceptsWorkAfterBoundary else { return nil }
-        let state = evidence?.state ?? .idle
-        let activityAt = evidence?.timestamp ?? modifiedAt
+        // Transfer ownership before appending to a potentially large partial line.
+        previous = nil
+        cursors.removeValue(forKey: path)
+        let initialOffset = offset
+        // Never consume bytes beyond the initial stat. A concurrent append belongs
+        // to the next notification. A short read must not advance the saved offset.
+        while offset < size {
+            let count = Int(min(size - offset, 64 * 1024))
+            guard let data = try? handle.read(upToCount: count), !data.isEmpty else { return nil }
+            cursor.consume(data, modified: fingerprint.modified, maxLine: tailLimit)
+            let suffix = data.suffix(256)
+            cursor.overlap = Data(cursor.overlap.suffix(256 - suffix.count)) + suffix
+            offset += UInt64(data.count)
+        }
+        cursor.finish(modified: fingerprint.modified)
+        cursor.fingerprint = fingerprint
+        cursors[path] = cursor
+        return cursor.result(bytes: Int(offset - initialOffset), incremental: incremental)
+    }
 
-        cursors[path] = Cursor(
-            offset: size,
-            fingerprint: fingerprint,
-            remainder: initial.remainder,
-            metadata: metadata,
-            state: state,
-            activityAt: activityAt,
-            acceptsWorkAfterBoundary: acceptsWorkAfterBoundary
-        )
-
-        return makeResult(
-            metadata: metadata,
-            kind: kind,
-            state: state,
-            updatedAt: activityAt,
-            bytesRead: initial.bytesRead,
-            wasIncremental: false
-        )
+    private func matchesOverlap(_ cursor: Cursor, handle: FileHandle) -> Bool {
+        do {
+            try handle.seek(toOffset: cursor.fingerprint.size - UInt64(cursor.overlap.count))
+            return try handle.read(upToCount: cursor.overlap.count) == cursor.overlap
+        } catch { return false }
     }
 
     func retain(paths: Set<String>) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         cursors = cursors.filter { paths.contains($0.key) }
     }
 
     public func forget(url: URL) {
         lock.lock()
+        defer { lock.unlock() }
         cursors.removeValue(forKey: url.standardizedFileURL.path)
-        lock.unlock()
-    }
-
-    private func makeResult(
-        metadata: Metadata,
-        kind: AgentKind,
-        state: AgentActivity,
-        updatedAt: Date,
-        bytesRead: Int,
-        wasIncremental: Bool
-    ) -> IncrementalTranscriptResult {
-        IncrementalTranscriptResult(
-            session: AgentSessionActivity(
-                id: metadata.sessionID,
-                kind: kind,
-                state: state,
-                updatedAt: updatedAt,
-                projectName: URL(fileURLWithPath: metadata.cwd).lastPathComponent,
-                processID: nil,
-                source: .transcript
-            ),
-            workingDirectory: URL(fileURLWithPath: metadata.cwd).standardizedFileURL.path,
-            bytesRead: bytesRead,
-            wasIncremental: wasIncremental
-        )
-    }
-
-    private func classify(
-        _ objects: [[String: Any]],
-        kind: AgentKind,
-        previousState: AgentActivity?,
-        acceptsWorkAfterBoundary: inout Bool,
-        compactingSince: Date?
-    ) -> TranscriptActivityEvidence? {
-        switch kind {
-        case .codex:
-            return ActivityLogScanner.codexEvidence(
-                objects,
-                previousState: previousState,
-                acceptsWorkAfterBoundary: &acceptsWorkAfterBoundary,
-                compactingSince: compactingSince
-            )
-        case .claude:
-            acceptsWorkAfterBoundary = false
-            return ActivityLogScanner.claudeEvidence(objects, compactingSince: compactingSince)
-        }
-    }
-
-    private func metadata(for url: URL, kind: AgentKind) -> Metadata? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: 128 * 1_024) else {
-            return nil
-        }
-        let text = String(decoding: data, as: UTF8.self)
-
-        for line in text.split(whereSeparator: \Character.isNewline) {
-            guard let data = String(line).data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                continue
-            }
-
-            switch kind {
-            case .codex:
-                guard object["type"] as? String == "session_meta",
-                      let payload = object["payload"] as? [String: Any],
-                      let sessionID = payload["id"] as? String,
-                      let cwd = payload["cwd"] as? String else { continue }
-                return Metadata(sessionID: sessionID, cwd: cwd)
-            case .claude:
-                guard let sessionID = object["sessionId"] as? String,
-                      let cwd = object["cwd"] as? String else { continue }
-                return Metadata(sessionID: sessionID, cwd: cwd)
-            }
-        }
-
-        return nil
-    }
-
-    private func readTail(url: URL, size: UInt64) -> (text: String, remainder: Data, bytesRead: Int)? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-
-        let limit = UInt64(tailLimit)
-        let offset = size > limit ? size - limit : 0
-        try? handle.seek(toOffset: offset)
-        guard var data = try? handle.read(upToCount: Int(size - offset)) else { return nil }
-
-        if offset > 0, let newline = data.firstIndex(of: 0x0A) {
-            data = Data(data[data.index(after: newline)...])
-        }
-
-        let split = completeJSONLines(in: data)
-        return (split.text, split.remainder, data.count)
-    }
-
-    private func read(url: URL, from offset: UInt64, count: UInt64) -> Data? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-        try? handle.seek(toOffset: offset)
-        // Never read past the size observed above: the writer may append more
-        // concurrently, and advancing by a stale stat size would replay bytes.
-        return try? handle.read(upToCount: Int(count))
-    }
-
-    private func completeJSONLines(in data: Data) -> (text: String, remainder: Data) {
-        guard !data.isEmpty else { return ("", Data()) }
-
-        if let text = String(data: data, encoding: .utf8), isCompleteJSONLines(text) {
-            return (text, Data())
-        }
-
-        guard let newline = data.lastIndex(of: 0x0A) else {
-            return ("", data)
-        }
-
-        let complete = Data(data[...newline])
-        let remainderStart = data.index(after: newline)
-        let remainder = remainderStart < data.endIndex ? Data(data[remainderStart...]) : Data()
-        return (String(data: complete, encoding: .utf8) ?? "", remainder)
-    }
-
-    private func isCompleteJSONLines(_ text: String) -> Bool {
-        let lines = text.split(whereSeparator: \Character.isNewline)
-        guard !lines.isEmpty else { return true }
-        return lines.allSatisfy { line in
-            guard let data = line.data(using: .utf8) else { return false }
-            return (try? JSONSerialization.jsonObject(with: data)) != nil
-        }
     }
 }

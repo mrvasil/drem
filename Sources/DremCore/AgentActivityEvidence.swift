@@ -13,10 +13,7 @@ public enum AgentActivityEvidence {
         }
         // Resuming a transcript does not resume its historical work. Legacy hooks use
         // whole seconds, so accept evidence in the process's first second.
-        return AgentSessionActivity(
-            id: session.id, kind: session.kind, state: .idle, updatedAt: startedAt,
-            projectName: session.projectName, processID: session.processID, source: session.source
-        )
+        return session.transitioning(to: .idle, phase: .completed, at: startedAt)
     }
 
     public static func merge(
@@ -26,7 +23,16 @@ public enum AgentActivityEvidence {
         var bySession: [String: AgentSessionActivity] = [:]
         for session in transcripts + hooks {
             let key = session.kind.rawValue + ":" + session.id
-            if let previous = bySession[key], previous.updatedAt > session.updatedAt { continue }
+            if let previous = bySession[key] {
+                // Stop from a retired turn cannot close its successor. A fresh
+                // prompt with a different ID can start the next turn.
+                if let prior = previous.turnID, let incoming = session.turnID, prior != incoming,
+                   session.source == .hook, session.state == .idle,
+                   session.phase == .completed || session.phase == .cancelled || session.phase == .failed { continue }
+                if previous.updatedAt > session.updatedAt { continue }
+                if previous.updatedAt == session.updatedAt, previous.state == .idle,
+                   session.state == .working, previous.turnID == session.turnID, session.turnID != nil { continue }
+            }
             bySession[key] = session
         }
         return bySession.values.sorted { $0.updatedAt > $1.updatedAt }
@@ -43,9 +49,7 @@ public enum AgentActivityEvidence {
         sessions.map { session in
             guard session.state == .working,
                   now.timeIntervalSince(session.updatedAt) >= timeout else { return session }
-            return AgentSessionActivity(id: session.id, kind: session.kind, state: .idle,
-                updatedAt: session.updatedAt, projectName: session.projectName,
-                processID: session.processID, source: session.source)
+            return session.transitioning(to: .idle, phase: .expired)
         }
     }
 
@@ -57,15 +61,8 @@ public enum AgentActivityEvidence {
             guard session.kind == .codex, let goalUpdatedAt = activeGoals[session.id] else {
                 return session
             }
-            return AgentSessionActivity(
-                id: session.id,
-                kind: session.kind,
-                state: .working,
-                updatedAt: max(session.updatedAt, goalUpdatedAt),
-                projectName: session.projectName,
-                processID: session.processID,
-                source: .goal
-            )
+            return session.transitioning(to: .working, phase: session.state == .working ? session.phase ?? .running : .running,
+                                         at: max(session.updatedAt, goalUpdatedAt), source: .goal)
         }.sorted { $0.updatedAt > $1.updatedAt }
     }
 }

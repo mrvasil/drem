@@ -32,6 +32,7 @@ public enum ActivitySource: String, Codable, Sendable {
     case transcript
     case goal
     case process
+    case appServer
 }
 
 public struct DetectedAgentProcess: Codable, Identifiable, Equatable, Sendable {
@@ -42,9 +43,17 @@ public struct DetectedAgentProcess: Codable, Identifiable, Equatable, Sendable {
     public let state: String
     public let command: String
     public let workingDirectory: String?
-    public let openTranscriptPaths: [String]
+    public internal(set) var openTranscriptPaths: [String]
     public let sessionIDHint: String?
     public let startedAt: Date?
+
+    public let isAppServer: Bool?
+    var isSharedCodexHost: Bool { isAppServer ?? (ProcessScanner.chatGPTCodexPath(in: command) != nil) }
+
+    var isManagedDaemon: Bool { isSharedCodexHost && command.contains("/.codex/packages/app-server-daemon/") }
+
+    // The desktop host has one process cwd for many independent chat projects.
+    var sessionWorkingDirectory: String? { isSharedCodexHost ? nil : workingDirectory }
 
     public init(
         id: Int32,
@@ -56,7 +65,8 @@ public struct DetectedAgentProcess: Codable, Identifiable, Equatable, Sendable {
         workingDirectory: String? = nil,
         openTranscriptPaths: [String] = [],
         sessionIDHint: String? = nil,
-        startedAt: Date? = nil
+        startedAt: Date? = nil,
+        isAppServer: Bool? = nil
     ) {
         self.id = id
         self.parentPID = parentPID
@@ -68,7 +78,15 @@ public struct DetectedAgentProcess: Codable, Identifiable, Equatable, Sendable {
         self.openTranscriptPaths = openTranscriptPaths
         self.sessionIDHint = sessionIDHint
         self.startedAt = startedAt
+        self.isAppServer = isAppServer
     }
+}
+
+/// A phase explains the observation. Only a confirmed, unexpired working
+/// session may own sleep prevention.
+public enum AgentPhase: String, Codable, Sendable {
+    case running, waitingForModel, tool, compacting, awaitingApproval, awaitingInput
+    case completed, cancelled, failed, expired
 }
 
 public struct AgentSessionActivity: Codable, Identifiable, Equatable, Sendable {
@@ -76,9 +94,12 @@ public struct AgentSessionActivity: Codable, Identifiable, Equatable, Sendable {
     public let kind: AgentKind
     public let state: AgentActivity
     public let updatedAt: Date
+    public let agentName: String?
     public let projectName: String?
     public let processID: Int32?
     public let source: ActivitySource
+    public let turnID: String?
+    public let phase: AgentPhase?
 
     public init(
         id: String,
@@ -87,15 +108,32 @@ public struct AgentSessionActivity: Codable, Identifiable, Equatable, Sendable {
         updatedAt: Date,
         projectName: String?,
         processID: Int32?,
-        source: ActivitySource
+        source: ActivitySource,
+        agentName: String? = nil,
+        turnID: String? = nil,
+        phase: AgentPhase? = nil
     ) {
         self.id = id
         self.kind = kind
         self.state = state
         self.updatedAt = updatedAt
         self.projectName = projectName
+        self.agentName = agentName
         self.processID = processID
         self.source = source
+        self.turnID = turnID
+        self.phase = phase
+    }
+
+    func bound(to pid: Int32?, project: String? = nil, agent: String? = nil) -> Self {
+        Self(id: id, kind: kind, state: state, updatedAt: updatedAt, projectName: project ?? projectName,
+             processID: pid, source: source, agentName: agent ?? agentName, turnID: turnID, phase: phase)
+    }
+
+    func transitioning(to state: AgentActivity, phase: AgentPhase, at date: Date? = nil,
+                       source: ActivitySource? = nil) -> Self {
+        Self(id: id, kind: kind, state: state, updatedAt: date ?? updatedAt, projectName: projectName,
+             processID: processID, source: source ?? self.source, agentName: agentName, turnID: turnID, phase: phase)
     }
 }
 

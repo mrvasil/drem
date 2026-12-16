@@ -6,26 +6,23 @@ public struct TranscriptActivityRecord: Sendable {
     public let transcriptPath: String
 }
 
-struct TranscriptActivityEvidence {
-    let state: AgentActivity
-    let timestamp: Date?
-
-    init(state: AgentActivity, timestamp: String?) {
-        self.state = state
-        self.timestamp = ActivityTimestamp.parse(timestamp)
-    }
-}
-
 public struct ActivityLogScanner: Sendable {
     private let homeDirectory: URL
     private let now: @Sendable () -> Date
-    private let tailLimit = 4 * 1_024 * 1_024
+    private let incrementalScanner: IncrementalTranscriptScanner
     private var fileManager: FileManager { .default }
 
     public init(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
                 now: @escaping @Sendable () -> Date = { Date() }) {
         self.homeDirectory = homeDirectory
         self.now = now
+        self.incrementalScanner = IncrementalTranscriptScanner()
+    }
+
+    init(homeDirectory: URL, scanner: IncrementalTranscriptScanner) {
+        self.homeDirectory = homeDirectory
+        now = { Date() }
+        incrementalScanner = scanner
     }
 
     public func scan() throws -> AgentSnapshot {
@@ -35,8 +32,10 @@ public struct ActivityLogScanner: Sendable {
 
     public func scan(processes: [DetectedAgentProcess]) -> AgentSnapshot {
         let processes = ClaudeSessionRegistry(homeDirectory: homeDirectory).applying(to: processes)
-        let hookSessions = HookStateStore(homeDirectory: homeDirectory).readValid(processes: processes)
-        let transcriptSessions = scanTranscriptRecords(processes: processes)
+        let store = HookStateStore(homeDirectory: homeDirectory)
+        let records = store.readAll()
+        let hookSessions = store.readValid(processes: processes, records: records)
+        let transcriptSessions = scanTranscriptRecords(processes: processes, hooks: records)
         let activeCodexGoals = (try? CodexGoalRegistry(homeDirectory: homeDirectory).readActiveGoals()) ?? [:]
         let statuses = AgentKind.allCases.map { kind in
             makeStatus(
@@ -127,55 +126,50 @@ public struct ActivityLogScanner: Sendable {
                   values.isRegularFile == true, let date = values.contentModificationDate else { return nil }
             return (url, date)
         }
-        let candidates = (openFiles + recentJSONLFiles(
-            at: root, limit: 40, sessionIDs: Set(processes.compactMap(\.sessionIDHint))
-        ).filter {
+        var hinted = Set(processes.compactMap(\.sessionIDHint))
+        if kind == .claude {
+            // Older child logs may be closed between writes while the parent is open.
+            for file in openFiles {
+                let folder = file.url.deletingLastPathComponent()
+                if folder.lastPathComponent == "subagents" {
+                    hinted.insert(folder.deletingLastPathComponent().lastPathComponent)
+                } else {
+                    hinted.insert(file.url.deletingPathExtension().lastPathComponent)
+                }
+            }
+        }
+        let needsHistory = processes.contains { $0.openTranscriptPaths.isEmpty && $0.sessionWorkingDirectory != nil }
+            || !hinted.isEmpty || kind == .claude
+        let history = needsHistory ? recentJSONLFiles(
+            at: root, limit: 40, sessionIDs: hinted
+        ) : []
+        let bindings = SessionProcessIndex(processes)
+        let candidates = openFiles.sorted { $0.modifiedAt > $1.modifiedAt } + history.filter {
             !openPaths.contains($0.url.standardizedFileURL.path)
-        }).sorted { $0.modifiedAt > $1.modifiedAt }
+        }
         var results: [TranscriptActivityRecord] = []
-        var newestByDirectory: [String: Date] = [:]
+        var matchedDirectories = Set<String>()
+        var matchedSessions = Set<String>()
 
         for candidate in candidates {
-            guard let metadata = metadata(for: candidate.url, kind: kind),
-                  let cwd = normalizedPath(metadata.cwd) else {
+            guard let metadata = incrementalScanner.metadata(for: candidate.url, kind: kind),
+                  !matchedSessions.contains(metadata.sessionID), let cwd = normalizedPath(metadata.cwd) else {
                 continue
             }
 
-            let exactProcessID = processID(
-                for: candidate.url, sessionID: metadata.sessionID, cwd: cwd,
-                processes: processes, allowDirectoryFallback: false
-            )
-            if exactProcessID == nil, let newest = newestByDirectory[cwd], newest > candidate.modifiedAt {
-                continue
-            }
+            let exactProcessID = bindings.owner(id: metadata.sessionID, path: candidate.url.path,
+                cwd: cwd, kind: kind, allowDirectory: false)
+            if exactProcessID == nil, matchedDirectories.contains(cwd) { continue }
+            guard let processID = exactProcessID ?? bindings.owner(id: metadata.sessionID, path: candidate.url.path,
+                cwd: cwd, kind: kind, allowDirectory: metadata.agentName == nil),
+                  let result = incrementalScanner.consume(url: candidate.url, kind: kind, hooks: hooks, metadata: metadata)
+            else { continue }
 
-            guard let processID = exactProcessID ?? processID(
-                for: candidate.url, sessionID: metadata.sessionID, cwd: cwd, processes: processes
-            ) else { continue }
-
-            guard let tail = readTail(candidate.url) else { continue }
-            let objects = JSONObjects.lines(in: tail)
-            var boundary = false
-            let compactingSince = hooks.first { $0.kind == kind && $0.sessionID == metadata.sessionID }?.compactionStartedAt
-            guard let evidence = kind == .codex
-                    ? Self.codexEvidence(objects, previousState: nil, acceptsWorkAfterBoundary: &boundary,
-                                         compactingSince: compactingSince)
-                    : Self.claudeEvidence(objects, compactingSince: compactingSince) else {
-                continue
-            }
-
-            if exactProcessID == nil { newestByDirectory[cwd] = candidate.modifiedAt }
+            matchedDirectories.insert(cwd)
+            matchedSessions.insert(metadata.sessionID)
             results.append(
                 TranscriptActivityRecord(
-                    session: AgentSessionActivity(
-                        id: metadata.sessionID,
-                        kind: kind,
-                        state: evidence.state,
-                        updatedAt: evidence.timestamp ?? candidate.modifiedAt,
-                        projectName: projectName(for: cwd),
-                        processID: processID,
-                        source: .transcript
-                    ),
+                    session: result.session.bound(to: processID),
                     workingDirectory: cwd,
                     transcriptPath: candidate.url.standardizedFileURL.path
                 )
@@ -185,192 +179,12 @@ public struct ActivityLogScanner: Sendable {
         return results
     }
 
-    private func processID(
-        for transcript: URL,
-        sessionID: String,
-        cwd: String,
-        processes: [DetectedAgentProcess],
-        allowDirectoryFallback: Bool = true
-    ) -> Int32? {
-        let transcriptPath = transcript.standardizedFileURL.path
-        let openFileMatches = processes.filter { process in
-            process.openTranscriptPaths.contains {
-                URL(fileURLWithPath: $0).standardizedFileURL.path == transcriptPath
-            }
-        }
-        if openFileMatches.count == 1 { return openFileMatches[0].id }
-
-        let hintedMatches = processes.filter { $0.sessionIDHint == sessionID }
-        if hintedMatches.count == 1 { return hintedMatches[0].id }
-
-        guard allowDirectoryFallback else { return nil }
-        let cwdMatches = processes.filter {
-            normalizedPath($0.workingDirectory) == cwd
-        }
-        guard cwdMatches.count == 1 else { return nil }
-
-        let process = cwdMatches[0]
-        if let sessionIDHint = process.sessionIDHint {
-            return sessionIDHint == sessionID ? process.id : nil
-        }
-        guard process.openTranscriptPaths.isEmpty else { return nil }
-        return process.id
-    }
-
     public static func classifyCodexLog(_ text: String) -> AgentActivity? {
-        codexEvidence(text)?.state
-    }
-
-    static func codexEvidence(
-        _ text: String,
-        previousState: AgentActivity? = nil
-    ) -> TranscriptActivityEvidence? {
-        var acceptsWorkAfterBoundary = false
-        return codexEvidence(
-            text,
-            previousState: previousState,
-            acceptsWorkAfterBoundary: &acceptsWorkAfterBoundary
-        )
-    }
-
-    static func codexEvidence(
-        _ text: String,
-        previousState: AgentActivity?,
-        acceptsWorkAfterBoundary: inout Bool
-    ) -> TranscriptActivityEvidence? {
-        codexEvidence(JSONObjects.lines(in: text), previousState: previousState,
-                      acceptsWorkAfterBoundary: &acceptsWorkAfterBoundary)
-    }
-
-    static func codexEvidence(
-        _ objects: [[String: Any]],
-        previousState: AgentActivity?,
-        acceptsWorkAfterBoundary: inout Bool,
-        compactingSince: Date? = nil
-    ) -> TranscriptActivityEvidence? {
-        var state: AgentActivity?
-        var timestamp: String?
-
-        for object in objects {
-            var eventState: AgentActivity?
-            let type = object["type"] as? String
-            let payload = object["payload"] as? [String: Any]
-            let payloadType = payload?["type"] as? String
-
-            if type == "turn_context" {
-                // Compaction and automatic continuations can begin a new
-                // agent turn without another task_started/user record. Arm
-                // only the next real work item; the boundary alone is idle.
-                acceptsWorkAfterBoundary = true
-            }
-
-            if type == "event_msg" {
-                if payloadType == "task_started" {
-                    eventState = .working
-                } else if payloadType == "task_complete" || payloadType == "turn_aborted" {
-                    eventState = .idle
-                }
-            }
-
-            if type == "response_item", payloadType == "message" {
-                let role = payload?["role"] as? String
-                let phase = payload?["phase"] as? String
-                if role == "user" {
-                    eventState = .working
-                } else if role == "assistant", phase == "final_answer",
-                          !isCompactionSummary(object, since: compactingSince) {
-                    eventState = .idle
-                }
-            }
-            if type == "response_item", eventState == nil,
-               acceptsWorkAfterBoundary || (state ?? previousState) != .idle {
-                // A long task may have pushed task_started outside the bounded
-                // window. Actual reasoning/tool work still proves activity,
-                // including after a new turn_context. Without that boundary,
-                // late outputs cannot reopen a terminal task.
-                if ["reasoning", "function_call", "function_call_output",
-                    "custom_tool_call", "custom_tool_call_output"].contains(payloadType ?? "")
-                    || (payloadType == "message"
-                        && payload?["role"] as? String == "assistant"
-                        && payload?["phase"] as? String == "commentary") {
-                    eventState = .working
-                }
-            }
-            if let eventState {
-                state = eventState
-                timestamp = object["timestamp"] as? String
-                acceptsWorkAfterBoundary = false
-            }
-        }
-
-        return state.map { TranscriptActivityEvidence(state: $0, timestamp: timestamp) }
+        TranscriptTurn.classify(text, kind: .codex)
     }
 
     public static func classifyClaudeLog(_ text: String) -> AgentActivity? {
-        claudeEvidence(text)?.state
-    }
-
-    static func claudeEvidence(_ text: String) -> TranscriptActivityEvidence? {
-        claudeEvidence(JSONObjects.lines(in: text))
-    }
-
-    static func claudeEvidence(_ objects: [[String: Any]], compactingSince: Date? = nil) -> TranscriptActivityEvidence? {
-        var state: AgentActivity?
-        var timestamp: String?
-
-        for object in objects {
-            var eventState: AgentActivity?
-            let type = object["type"] as? String
-            if type == "user" {
-                eventState = .working
-            } else if type == "assistant",
-                      let message = object["message"] as? [String: Any],
-                      let stopReason = message["stop_reason"] as? String {
-                if stopReason == "end_turn", !isCompactionSummary(object, since: compactingSince) {
-                    eventState = .idle
-                } else if stopReason == "tool_use" {
-                    eventState = .working
-                }
-            }
-            if let eventState {
-                state = eventState
-                timestamp = object["timestamp"] as? String
-            }
-        }
-
-        return state.map { TranscriptActivityEvidence(state: $0, timestamp: timestamp) }
-    }
-
-    private static func isCompactionSummary(_ object: [String: Any], since: Date?) -> Bool {
-        guard let since else { return false }
-        // PreCompact proves that the final assistant message belongs to the
-        // summarizer, not the user turn. Explicit task_complete/turn_aborted
-        // and Stop/Interrupt still terminate normally. Never suppress history.
-        guard let timestamp = TranscriptActivityEvidence(
-            state: .idle, timestamp: object["timestamp"] as? String
-        ).timestamp else { return false }
-        return timestamp >= since
-    }
-
-    private func metadata(for url: URL, kind: AgentKind) -> (sessionID: String, cwd: String)? {
-        guard let head = readHead(url) else { return nil }
-
-        for object in JSONObjects.lines(in: head) {
-            switch kind {
-            case .codex:
-                guard object["type"] as? String == "session_meta",
-                      let payload = object["payload"] as? [String: Any],
-                      let sessionID = payload["id"] as? String,
-                      let cwd = payload["cwd"] as? String else { continue }
-                return (sessionID, cwd)
-            case .claude:
-                guard let sessionID = object["sessionId"] as? String,
-                      let cwd = object["cwd"] as? String else { continue }
-                return (sessionID, cwd)
-            }
-        }
-
-        return nil
+        TranscriptTurn.classify(text, kind: .claude)
     }
 
     private func recentJSONLFiles(
@@ -395,57 +209,17 @@ public struct ActivityLogScanner: Sendable {
         let sorted = result.sorted { $0.1 > $1.1 }
         let bound = sorted.dropFirst(limit).filter { url, _ in
             let name = url.deletingPathExtension().lastPathComponent
-            return sessionIDs.contains(name)
+            let folder = url.deletingLastPathComponent()
+            let boundChild = folder.lastPathComponent == "subagents"
+                && sessionIDs.contains(folder.deletingLastPathComponent().lastPathComponent)
+            return boundChild || sessionIDs.contains(name)
                 || (name.hasPrefix("rollout-") && sessionIDs.contains { name.hasSuffix("-" + $0) })
         }
         return Array(sorted.prefix(limit)) + bound
     }
 
-    private func readHead(_ url: URL, limit: Int = 128 * 1_024) -> String? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-        let data = try? handle.read(upToCount: limit)
-        // The byte limit may split a later UTF-8 character. Preserve complete
-        // earlier JSON lines instead of rejecting the entire metadata window.
-        return data.map { String(decoding: $0, as: UTF8.self) }
-    }
-
-    private func readTail(_ url: URL) -> String? {
-        guard let handle = try? FileHandle(forReadingFrom: url),
-              let size = try? handle.seekToEnd() else { return nil }
-        defer { try? handle.close() }
-
-        let offset = size > UInt64(tailLimit) ? size - UInt64(tailLimit) : 0
-        try? handle.seek(toOffset: offset)
-        guard var data = try? handle.read(upToCount: Int(size - offset)) else { return nil }
-
-        // Drop the partial first line BEFORE UTF-8 decoding: the first byte can
-        // be a continuation byte of a Cyrillic character in a large transcript.
-        if offset > 0 {
-            guard let newline = data.firstIndex(of: 0x0A) else { return nil }
-            data = Data(data[data.index(after: newline)...])
-        }
-        return String(decoding: data, as: UTF8.self)
-    }
-
     private func normalizedPath(_ path: String?) -> String? {
         guard let path, !path.isEmpty else { return nil }
         return URL(fileURLWithPath: path).standardizedFileURL.path
-    }
-
-    private func projectName(for path: String) -> String {
-        URL(fileURLWithPath: path).lastPathComponent
-    }
-}
-
-enum JSONObjects {
-    static func lines(in text: String) -> [[String: Any]] {
-        text.split(whereSeparator: \Character.isNewline).compactMap { line in
-            guard let data = line.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return nil
-            }
-            return object
-        }
     }
 }

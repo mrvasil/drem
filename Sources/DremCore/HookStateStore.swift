@@ -1,9 +1,11 @@
+import Darwin
 import Foundation
 
 public struct HookInput: Decodable, Sendable {
     public let sessionID: String
     public let cwd: String
     public let eventName: String
+    public let agentID: String?
     public let turnID: String?
     public let source: String?
     public let trigger: String?
@@ -13,6 +15,7 @@ public struct HookInput: Decodable, Sendable {
         case cwd
         case eventName = "hook_event_name"
         case turnID = "turn_id"
+        case agentID = "agent_id"
         case source, trigger
     }
 }
@@ -27,6 +30,20 @@ public struct HookStateRecord: Codable, Sendable {
     public let eventName: String
     /// State to restore after compaction. Optional for old on-disk records.
     public let compactionResumeState: AgentActivity?
+    public let agentName: String?
+    public let turnID: String?
+
+    var phase: AgentPhase? {
+        switch eventName {
+        case "PreCompact": return .compacting
+        case "PreToolUse": return .tool
+        case "UserPromptSubmit", "PostToolUse", "PostToolUseFailure": return .waitingForModel
+        case "Interrupt": return .cancelled
+        case "StopFailure": return .failed
+        case "Stop", "SubagentStop": return .completed
+        default: return state == .working ? .running : nil
+        }
+    }
 
     public var compactionStartedAt: Date? {
         eventName == "PreCompact" && state == .working ? updatedAt : nil
@@ -50,9 +67,9 @@ public struct HookStateStore: Sendable {
 
     public static func activity(for eventName: String) -> AgentActivity? {
         switch eventName {
-        case "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "PreCompact":
+        case "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "PreCompact", "SubagentStart":
             return .working
-        case "SessionStart", "Stop", "StopFailure", "Interrupt":
+        case "SessionStart", "Stop", "StopFailure", "Interrupt", "SubagentStop":
             return .idle
         case "SessionEnd":
             return .offline
@@ -62,7 +79,13 @@ public struct HookStateStore: Sendable {
     }
 
     public func record(input: HookInput, kind: AgentKind, processID: Int32?, now: Date = Date()) throws {
-        let file = stateFile(kind: kind, sessionID: input.sessionID)
+        let agent = kind == .claude ? input.agentID.flatMap { $0.isEmpty ? nil : $0 } : nil
+        if ["SubagentStart", "SubagentStop"].contains(input.eventName), agent == nil { return }
+        let id = agent.map { ClaudeSubagent.sessionID(parent: input.sessionID, agent: $0) } ?? input.sessionID
+        try ensureDirectory()
+        let lock = try lockDirectory()
+        defer { close(lock) }
+        let file = stateFile(kind: kind, sessionID: id)
         let previous = readRecord(at: file)
         var resumeState: AgentActivity?
         let activity: AgentActivity
@@ -76,7 +99,7 @@ public struct HookStateStore: Sendable {
         } else if input.eventName == "SessionStart", input.source == "compact" {
             // Older clients may lack PostCompact. A continuation is not a
             // fresh idle session. With no compact hook, leave evidence alone.
-            guard let previous = readRecord(at: file),
+            guard let previous,
                   let priorResume = previous.compactionResumeState else { return }
             resumeState = priorResume
             activity = priorResume
@@ -84,22 +107,25 @@ public struct HookStateStore: Sendable {
             guard let value = Self.activity(for: input.eventName) else { return }
             activity = value
         }
-        try ensureDirectory()
-
+        if let previous {
+            if previous.updatedAt > now { return }
+            if previous.state == .working, let active = previous.turnID, let incoming = input.turnID, active != incoming,
+               ["Stop", "StopFailure", "Interrupt", "SessionEnd"].contains(input.eventName) { return }
+        }
         if activity == .offline {
-            removeSession(kind: kind, sessionID: input.sessionID)
+            removeSession(kind: kind, sessionID: id)
             return
         }
 
         let record = HookStateRecord(
-            sessionID: input.sessionID,
+            sessionID: id,
             kind: kind,
             state: activity,
             updatedAt: now,
             cwd: input.cwd,
             processID: processID,
             eventName: input.eventName,
-            compactionResumeState: resumeState
+            compactionResumeState: resumeState, agentName: agent, turnID: input.turnID
         )
         let encoder = JSONEncoder()
         // A summary and PostCompact can be milliseconds apart. Whole-second
@@ -113,15 +139,20 @@ public struct HookStateStore: Sendable {
         try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 
-    public func readValid(processes: [DetectedAgentProcess]) -> [AgentSessionActivity] {
-        let liveProcesses = Dictionary(uniqueKeysWithValues: processes.map { ($0.id, $0) })
-        return readAll().compactMap { record in
-            guard let processID = record.processID,
-                  let process = liveProcesses[processID],
-                  process.kind == record.kind,
-                  process.workingDirectory.map({ normalizedPath($0) }) == normalizedPath(record.cwd) else {
-                return nil
+    public func readValid(processes: [DetectedAgentProcess], records: [HookStateRecord]? = nil) -> [AgentSessionActivity] {
+        let live = Dictionary(uniqueKeysWithValues: processes.map { ($0.id, $0) })
+        let indexes = Dictionary(grouping: processes, by: \.kind).mapValues(SessionProcessIndex.init)
+        return (records ?? readAll()).compactMap { record in
+            let exact = indexes[record.kind]?.owner(id: record.sessionID, path: nil, cwd: record.cwd,
+                                                    kind: record.kind, allowDirectory: false)
+            let processID: Int32?
+            if let pid = record.processID, let process = live[pid], process.kind == record.kind,
+               !process.isSharedCodexHost, process.sessionWorkingDirectory.map(normalizedPath) == normalizedPath(record.cwd) {
+                processID = pid
+            } else {
+                processID = exact
             }
+            guard let processID else { return nil }
 
             return AgentSessionActivity(
                 id: record.sessionID,
@@ -130,7 +161,7 @@ public struct HookStateStore: Sendable {
                 updatedAt: record.updatedAt,
                 projectName: URL(fileURLWithPath: record.cwd).lastPathComponent,
                 processID: processID,
-                source: .hook
+                source: .hook, agentName: record.agentName, turnID: record.turnID, phase: record.phase
             )
         }
     }
@@ -156,11 +187,37 @@ public struct HookStateStore: Sendable {
         return latest.values.sorted { $0.updatedAt > $1.updatedAt }
     }
 
+    func observedFiles(kind: AgentKind, sessionID: String) -> [String] {
+        let name = stateFile(kind: kind, sessionID: sessionID).lastPathComponent
+        return observedDirectoryURLs.map { $0.appendingPathComponent(name).path }
+    }
+
     public func removeSession(kind: AgentKind, sessionID: String) {
         let name = stateFile(kind: kind, sessionID: sessionID).lastPathComponent
         for directory in [stateDirectory, legacyStateDirectory] {
             try? fileManager.removeItem(at: directory.appendingPathComponent(name))
         }
+    }
+
+    // All current hook writers share this short critical section with exit
+    // cleanup. An unowned record can belong to a resumed process.
+    private func lockDirectory() throws -> Int32 {
+        let fd = open(directoryURL.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(.EIO) }
+        guard flock(fd, LOCK_EX) == 0 else {
+            close(fd)
+            throw POSIXError(.EIO)
+        }
+        return fd
+    }
+
+    func removeIfStillOwned(_ record: HookStateRecord, by pid: Int32) {
+        guard record.processID == pid, let lock = try? lockDirectory() else { return }
+        defer { close(lock) }
+        let url = stateFile(kind: record.kind, sessionID: record.sessionID)
+        guard let current = readRecord(at: url), current.processID == pid,
+              current.updatedAt == record.updatedAt, current.turnID == record.turnID else { return }
+        try? fileManager.removeItem(at: url)
     }
 
     func readRecord(at file: URL) -> HookStateRecord? {
@@ -169,7 +226,7 @@ public struct HookStateStore: Sendable {
         decoder.dateDecodingStrategy = .custom { decoder in
             let value = try decoder.singleValueContainer()
             let string = try value.decode(String.self)
-            guard let date = TranscriptActivityEvidence(state: .idle, timestamp: string).timestamp else {
+            guard let date = ActivityTimestamp.parse(string) else {
                 throw DecodingError.dataCorruptedError(in: value, debugDescription: "Invalid hook timestamp")
             }
             return date

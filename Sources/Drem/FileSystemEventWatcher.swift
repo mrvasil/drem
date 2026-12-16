@@ -69,7 +69,7 @@ final class FileSystemEventWatcher {
 
     /// FSEvents is a discovery stream and may delay writes to open files.
     /// Vnode sources deliver writes to known transcripts without polling.
-    func setTrackedFiles(_ paths: [String]) {
+    func setTrackedFiles(_ paths: [String], changedPaths: Set<String>? = nil) {
         fileLock.lock()
         defer { fileLock.unlock() }
         let wanted = Set(paths)
@@ -77,6 +77,7 @@ final class FileSystemEventWatcher {
             fileWatches.removeValue(forKey: path)?.source.cancel()
         }
         for path in wanted {
+            if fileWatches[path] != nil, let changedPaths, !changedPaths.contains(path) { continue }
             guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
                   let number = attributes[.systemFileNumber] as? NSNumber else {
                 fileWatches.removeValue(forKey: path)?.source.cancel()

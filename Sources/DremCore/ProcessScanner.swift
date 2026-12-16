@@ -1,6 +1,9 @@
+import Darwin
 import Foundation
 
 public struct ProcessScanner: Sendable {
+    private static let runtimeNames: Set<Substring> = ["codex", "claude", "node", "nodejs", "deno", "bun"]
+
     private struct OpenFileDetails {
         var workingDirectory: String?
         var transcriptPaths = Set<String>()
@@ -41,7 +44,17 @@ public struct ProcessScanner: Sendable {
             .compactMap(Self.parse(line:))
             .filter { $0.id != ownPID }
 
-        let openFiles = openFileDetails(for: detected.map(\.id))
+        var openFiles: [Int32: OpenFileDetails] = [:]
+        var fallback: [Int32] = []
+        for item in detected {
+            if let paths = Self.transcriptPaths(for: item.id),
+               let cwd = Self.workingDirectory(for: item.id) {
+                openFiles[item.id] = OpenFileDetails(workingDirectory: cwd, transcriptPaths: paths)
+            } else {
+                fallback.append(item.id)
+            }
+        }
+        openFiles.merge(openFileDetails(for: fallback)) { _, new in new }
         return detected
             .map { item in
                 let details = openFiles[item.id]
@@ -55,7 +68,8 @@ public struct ProcessScanner: Sendable {
                     workingDirectory: details?.workingDirectory,
                     openTranscriptPaths: details.map { Array($0.transcriptPaths).sorted() } ?? [],
                     sessionIDHint: item.sessionIDHint,
-                    startedAt: ProcessLiveness.startTime(item.id)
+                    startedAt: ProcessLiveness.startTime(item.id),
+                    isAppServer: item.isAppServer
                 )
             }
             .sorted { lhs, rhs in
@@ -79,13 +93,25 @@ public struct ProcessScanner: Sendable {
 
         let elapsed = String(fields[2])
         let state = String(fields[3])
-        let command = String(fields[4])
         let arguments = String(fields[5])
+        // macOS truncates a non-final ps comm column (e.g. "/Applications/Ch").
+        // argv[0] identifies the embedded CLI independently of that column.
+        let argv0 = arguments.prefix { !$0.isWhitespace }
+        let name = argv0.split(separator: "/").last
+        let command = name.map(runtimeNames.contains) == true ? String(argv0) : String(fields[4])
 
         guard let kind = classify(command: command, arguments: arguments) else {
             return nil
         }
 
+        let words = arguments.split(whereSeparator: \.isWhitespace)
+        // Global config switches can precede the actual Codex subcommand.
+        var index = 1
+        while index + 1 < words.count, ["-c", "--config", "--enable", "--disable"].contains(words[index]) {
+            index += 2
+        }
+        let appServer = kind == .codex && index < words.count && words[index] == "app-server"
+        if appServer, words.dropFirst(index + 1).starts(with: ["daemon", "pid-update-loop"]) { return nil }
         return DetectedAgentProcess(
             id: pid,
             parentPID: parentPID,
@@ -93,13 +119,13 @@ public struct ProcessScanner: Sendable {
             elapsed: elapsed,
             state: state,
             command: command,
-            sessionIDHint: sessionIDHint(in: arguments)
+            sessionIDHint: appServer ? nil : sessionIDHint(in: arguments),
+            isAppServer: appServer
         )
     }
 
     public static func classify(command: String, arguments: String) -> AgentKind? {
         let executable = URL(fileURLWithPath: command).lastPathComponent.lowercased()
-        let normalizedArguments = arguments.lowercased()
 
         if executable == "codex" {
             return .codex
@@ -109,13 +135,14 @@ public struct ProcessScanner: Sendable {
             return .claude
         }
 
-        if normalizedArguments.hasPrefix("/applications/chatgpt.app/contents/resources/codex ") {
+        if chatGPTCodexPath(in: arguments) != nil {
             return .codex
         }
 
         let isJavaScriptRuntime = ["node", "nodejs", "bun", "deno"].contains(executable)
         guard isJavaScriptRuntime else { return nil }
 
+        let normalizedArguments = arguments.lowercased()
         if normalizedArguments.contains("node_modules/@openai/codex") ||
             normalizedArguments.contains("/@openai/codex/bin/codex") {
             return .codex
@@ -129,6 +156,16 @@ public struct ProcessScanner: Sendable {
         return nil
     }
 
+    static func chatGPTCodexPath(in arguments: String) -> String? {
+        let path = arguments.prefix { !$0.isWhitespace }
+        guard path.first == "/" else { return nil }
+        let executable = path.lowercased()
+        guard executable.hasSuffix("/chatgpt.app/contents/resources/codex")
+            || executable.hasSuffix("/chatgpt.app/contents/resources/codex-cli/codexcli.app/contents/macos/codex")
+        else { return nil }
+        return String(path)
+    }
+
     public static func sessionIDHint(in arguments: String) -> String? {
         let fields = arguments.split(whereSeparator: { $0 == " " || $0 == "\t" })
         for (index, field) in fields.enumerated()
@@ -139,6 +176,43 @@ public struct ProcessScanner: Sendable {
             if !value.hasPrefix("-") { return value }
         }
         return nil
+    }
+
+    private static func workingDirectory(for pid: Int32) -> String? {
+        var info = proc_vnodepathinfo()
+        let size = Int32(MemoryLayout.size(ofValue: info))
+        guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
+        return withUnsafeBytes(of: &info.pvi_cdir.vip_path) {
+            String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self)
+        }
+    }
+
+    /// nil means the list is incomplete. Never treat a failed read as a closed chat.
+    static func transcriptPaths(for pid: Int32) -> Set<String>? {
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        let bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard bytes > 0, bytes < 1_048_576 else { return nil }
+        var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(bytes) / stride + 64)
+        let used = descriptors.withUnsafeMutableBytes {
+            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count))
+        }
+        guard used > 0, Int(used) < descriptors.count * stride else { return nil }
+        var paths = Set<String>()
+        for fd in descriptors.prefix(Int(used) / stride) where fd.proc_fdtype == PROX_FDTYPE_VNODE {
+            var info = vnode_fdinfowithpath()
+            let size = Int32(MemoryLayout.size(ofValue: info))
+            guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, size) == size else {
+                // Revoked vnodes and descriptors closed between the two calls
+                // no longer name a file. Permission errors are inconclusive.
+                if errno == ENOENT || errno == EBADF { continue }
+                return nil
+            }
+            let path = withUnsafeBytes(of: &info.pvip.vip_path) {
+                String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self)
+            }
+            if isAgentTranscript(path) { paths.insert(path) }
+        }
+        return paths
     }
 
     private func openFileDetails(for processIDs: [Int32]) -> [Int32: OpenFileDetails] {
@@ -174,7 +248,7 @@ public struct ProcessScanner: Sendable {
                 let path = String(value)
                 if currentDescriptor == "cwd" {
                     result[currentPID, default: OpenFileDetails()].workingDirectory = path
-                } else if isAgentTranscript(path) {
+                } else if Self.isAgentTranscript(path) {
                     result[currentPID, default: OpenFileDetails()].transcriptPaths.insert(
                         URL(fileURLWithPath: path).standardizedFileURL.path
                     )
@@ -185,7 +259,7 @@ public struct ProcessScanner: Sendable {
         return result
     }
 
-    private func isAgentTranscript(_ path: String) -> Bool {
+    private static func isAgentTranscript(_ path: String) -> Bool {
         guard path.hasSuffix(".jsonl") else { return false }
         return path.contains("/.codex/sessions/") || path.contains("/.claude/projects/")
     }
