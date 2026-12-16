@@ -9,8 +9,9 @@
 <p align="center"><a href="../README.md">Русский</a> · English</p>
 
 **drem** is a native macOS menu-bar app that tracks active Codex and Claude Code
-tasks and holds off sleep until the last task ends. An open agent process alone
-does not count as work.
+tasks. Version [1.7.0](../CHANGELOG.md) tracks local Codex sessions in ChatGPT
+for macOS and the CLI, including background tasks and subagents. An idle
+terminal does not keep the Mac awake.
 
 SwiftUI and AppKit. No account, cloud backend, telemetry, or third-party Swift
 package dependencies.
@@ -20,8 +21,8 @@ sleep and recovery preferences without deleting the old settings.
 The installer replaces old hooks while preserving unrelated handlers.
 
 <p align="center">
-  <img src="assets/menu-bar.jpeg" alt="drem menu showing Codex, Claude Code and the sleep controls" width="360">
-  <br><sub>The actual drem 1.5.0 popover. Project folder names appear below each agent.</sub>
+  <img src="assets/active-agents.png" alt="drem menu showing Codex, Claude Code and the sleep controls" width="360">
+  <br><sub>The macOS 27 panel with sample local sessions.</sub>
 </p>
 
 ## What it does
@@ -35,12 +36,12 @@ The installer replaces old hooks while preserving unrelated handlers.
   session, then restores its previous brightness on opening.
 - Supports manual sessions, timers, battery cutoffs and a global shortcut.
 - Uses one static star: yellow while preventing sleep, system color when off or
-  paused. A count shows working sessions. The popover shows
-  sleep status and the end time of a manual session.
+  paused. The panel lists active projects, identifies subagents and shows
+  the current wake reason or timer deadline.
 
-When the last task finishes, drem releases its sleep assertions and lid override.
-macOS resumes its normal sleep policy. It does not force sleep, and it cannot
-release assertions owned by other applications.
+When the last task finishes, an active manual session can still keep the
+Mac awake according to your lid and lock preferences. Once all wake reasons
+end, macOS resumes its normal sleep policy. Other apps may still hold assertions.
 
 ## Build and install
 
@@ -50,8 +51,11 @@ the [latest release](https://github.com/mrvasil/drem/releases/latest), move
 The ad-hoc signature may require **Control-click → Open** on first launch; do not
 disable Gatekeeper globally.
 
-Building from source requires macOS 13+, Git, Python 3 and an Apple developer toolchain with Swift 6+.
-Tests require macOS 14+.
+Upgrading to 1.7.0? Run `python3 install-hooks.py` from the extracted folder
+to register the new Claude Code subagent hooks.
+
+The app targets macOS 13+. Building requires Git, Python 3.10+ and the macOS 26
+SDK or later. Use full Xcode 26 or later for tests.
 
 ```sh
 xcode-select --install
@@ -80,17 +84,18 @@ signed, not notarized Developer ID releases.
 
 ## Set it and leave it
 
-Enable **«Не давать Mac уснуть»** (prevent sleep) and
-**«Пока работают агенты»** (while agents work) in the popover.
-The latter enables agent-controlled closed-lid operation and may request an
+Enable **«Пока работают агенты»** (while agents work) in the panel.
+This enables agent-controlled closed-lid operation and may request an
 administrator password on first setup.
 
-The agent mode takes priority over manual timers and power/display automation.
-Finishing the last task removes the app's blockers while leaving the mode ready
-for the next task. Battery protection remains in effect.
+Moving the slider starts a manual timer on release. When both modes are on,
+the Mac stays awake until the timer expires and the last agent finishes.
+The moon cancels only the manual timer. Infinity keeps the manual session on
+until you stop it. Battery protection and manual lid and lock preferences
+still apply. Agent mode takes priority over power and display automation.
 
 Enable **«Вне дома»** before leaving. It does not own a sleep assertion: with no
-active task the locked Mac follows normal sleep policy. With an active task the
+active task or timer the locked Mac follows normal sleep policy. With an active task the
 system stays awake, while the locked display is allowed to turn off. A failed
 lock request is reported instead of being presented as protected.
 

@@ -40,17 +40,37 @@ cp "$PROJECT_ROOT/LICENSE" "$PROJECT_ROOT/THIRD_PARTY_NOTICES.md" "$PACKAGE_DIR/
 cat > "$PACKAGE_DIR/README.txt" <<EOF
 drem $VERSION ($BUILD) for Apple Silicon
 
-1. Move drem.app to ~/Applications.
-2. Open it once with Control-click > Open if macOS asks for confirmation.
-3. For reliable Codex and Claude Code lifecycle events, run from this folder:
+1. Quit any running copy of drem and move drem.app to ~/Applications.
+2. For Codex and Claude Code lifecycle events, run from this folder:
    python3 install-hooks.py
-4. Start drem from ~/Applications.
+   Run it again on upgrade to register new events. Review Codex hooks in /hooks.
+3. Start drem from ~/Applications. Check the menu bar for a star.
+4. Enable «Пока работают агенты» to prevent sleep during tasks.
+   The slider also starts a manual timer. See RELEASE_NOTES.md for changes.
 
 The app is ad-hoc signed and is not notarized with Apple Developer ID.
 Do not disable Gatekeeper globally.
 
 Documentation: https://github.com/mrvasil/drem
 EOF
+
+NOTES="$PACKAGE_DIR/RELEASE_NOTES.md"
+cat > "$NOTES" <<EOF
+## drem $VERSION ($BUILD) for Apple Silicon
+
+The ZIP includes the app, hook installer, licenses and setup instructions.
+This build uses an ad-hoc signature without Apple notarization.
+On first launch macOS may ask you to confirm opening the app in Privacy & Security.
+
+EOF
+awk -v version="$VERSION" '
+    /^## / { if (found) exit; found = ($2 == version); next }
+    found { print }
+' "$PROJECT_ROOT/CHANGELOG.md" >> "$NOTES"
+if [[ -n "$EXPECTED_VERSION" ]] && ! grep -q '^### ' "$NOTES"; then
+    print -u2 "Missing changelog entry for $VERSION"
+    exit 1
+fi
 
 rm -f "$ARCHIVE" "$CHECKSUMS"
 ditto -c -k --sequesterRsrc --keepParent "$PACKAGE_DIR" "$ARCHIVE"
@@ -72,6 +92,7 @@ for required in \
     "$VERIFIED_APP/Contents/Resources/Agents/LICENSE.txt" \
     "$VERIFIED_PACKAGE/install-hooks.py" \
     "$VERIFIED_PACKAGE/README.txt" \
+    "$VERIFIED_PACKAGE/RELEASE_NOTES.md" \
     "$VERIFIED_PACKAGE/LICENSE" \
     "$VERIFIED_PACKAGE/THIRD_PARTY_NOTICES.md"; do
     [[ -e "$required" ]]
@@ -91,5 +112,6 @@ VERIFIED_BUILD="$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$VERIFIED_
 [[ "$VERIFIED_VERSION" == "$VERSION" ]]
 [[ "$VERIFIED_BUILD" == "$BUILD" ]]
 
+cp "$VERIFIED_PACKAGE/RELEASE_NOTES.md" "$OUTPUT_DIR/RELEASE_NOTES.md"
 print "$ARCHIVE"
 print "$CHECKSUMS"

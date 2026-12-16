@@ -7,7 +7,7 @@
 | Компонент | Требование |
 | :--- | :--- |
 | Приложение | macOS 13 или новее |
-| Сборка и тесты | Swift 6+, Xcode или Command Line Tools; тесты на macOS 14+ |
+| Сборка и тесты | SDK macOS 26+ из Xcode или Command Line Tools. Для тестов рекомендуется полный Xcode 26+ |
 | Установщик hooks | Python 3.10+ |
 | Агенты | Локальный Codex или Claude Code с обычными каталогами журналов |
 | Закрытая крышка | MacBook и одноразовое разрешение администратора |
@@ -28,8 +28,8 @@
 shasum -a 256 -c SHA256SUMS.txt
 ```
 
-Внутри находятся `drem.app`, установщик lifecycle hooks, лицензия и
-атрибуция. Артефакт собран на Apple Silicon runner, ad-hoc подписан и проверен
+Внутри находятся `drem.app`, установщик lifecycle hooks, описание изменений
+`RELEASE_NOTES.md`, лицензия и атрибуция. Артефакт собран на Apple Silicon runner, ad-hoc подписан и проверен
 `codesign --verify --deep --strict`. Developer ID и notarization пока нет,
 поэтому при первом запуске может понадобиться **Control-click → Открыть**.
 Gatekeeper целиком не отключай.
@@ -81,6 +81,11 @@ git pull --ff-only
 make install
 ```
 
+При обновлении из ZIP до 1.7.0 замени приложение в `~/Applications` и
+повторно запусти `python3 install-hooks.py` из распакованной папки. Новая версия
+регистрирует события запуска и завершения субагентов Claude Code. Конфигурации,
+которые уже содержат нужные обработчики, остаются без изменений.
+
 После обновления с Agent Watch новый домен настроек `local.mrvasil.drem`
 однократно импортирует прежние значения. Существующие настройки drem имеют
 приоритет; старый домен не удаляется и остаётся резервной копией.
@@ -91,7 +96,7 @@ make install
 | Агент | События установщика |
 | :--- | :--- |
 | Codex | `SessionStart`, `UserPromptSubmit`, `PreCompact`, `PostCompact`, `Stop`, `Interrupt`, `SessionEnd` |
-| Claude Code | `SessionStart`, `UserPromptSubmit`, `PreCompact`, `PostCompact`, `Stop`, `StopFailure`, `SessionEnd` |
+| Claude Code | `SessionStart`, `UserPromptSubmit`, `PreCompact`, `PostCompact`, `SubagentStart`, `SubagentStop`, `Stop`, `StopFailure`, `SessionEnd` |
 
 Это список записей нашего установщика, а не гарантия наличия каждого события
 во всех версиях агента. В Codex проверь `/hooks`, если требуется доверие.

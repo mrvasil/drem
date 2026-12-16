@@ -22,6 +22,7 @@ jobs:
         id: version
         shell: zsh {0}
         run: |
+          set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
           bundle_version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Resources/Info.plist)"
           [[ "$version" == "$bundle_version" ]]
@@ -53,19 +54,10 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         shell: zsh {0}
         run: |
-          notes="$RUNNER_TEMP/release-notes.md"
-          cat > "$notes" <<EOF
-          Ready-to-run build for Apple Silicon Macs.
-
-          The app is ad-hoc signed, not notarized with Apple Developer ID. On first launch, macOS may require **Control-click → Open**. Do not disable Gatekeeper globally.
-
-          The ZIP also contains the hook installer, license, attribution, and installation notes.
-          EOF
           gh release create "$GITHUB_REF_NAME" \
             "dist/release/drem-$VERSION-macOS-arm64.zip" \
             "dist/release/SHA256SUMS.txt" \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "drem $VERSION" \
-            --notes "$(cat "$notes")" \
-            --generate-notes
+            --notes-file dist/release/RELEASE_NOTES.md

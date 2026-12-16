@@ -15,7 +15,9 @@ make test
 make build
 ```
 
-Use Swift 6+ on macOS 14+ for tests. No package dependencies are required.
+Build with the macOS 26 SDK or later for SwiftUI Liquid Glass. The deployment
+target remains macOS 13. Use full Xcode 26 or later for tests. No external
+package dependencies are required.
 `make check` runs repository hygiene checks and installer tests against temporary
 fixtures. `make test` runs the core self-test and Swift Testing suites.
 It does not change your pmset configuration or request an administrator password.
@@ -26,7 +28,7 @@ It does not change your pmset configuration or request an administrator password
 - Exact session identity takes precedence over working-directory guesses.
 - Finishing the last agent releases every blocker owned by agent mode.
 - Brightness restoration must never prolong sleep prevention.
-- The icon follows blocker state and appearance preferences, not agent activity.
+- The gold star follows the system sleep assertion, even when a timer overlaps agent work.
 - Do not add per-second process discovery, transcript rescans or UI animations.
 - Keep user defaults, lifecycle hooks and recovery data compatible.
 - Preserve third-party copyright and SPDX notices.
