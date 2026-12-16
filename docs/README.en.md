@@ -1,145 +1,127 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
-    <img src="assets/hero-light.svg" alt="drem — Let agents work. Let your Mac rest." width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.webp">
+    <img src="assets/hero-light.webp" width="100%" alt="drem on macOS. Codex and its subagent Scout are working on Atlas while Claude Code works on Studio.">
   </picture>
 </p>
 
-<p align="center"><strong>Keep your Mac awake while your coding agents work.</strong></p>
-<p align="center"><a href="../README.md">Русский</a> · English</p>
-
-**drem** is a native macOS menu-bar app that tracks active Codex and Claude Code
-tasks. Version [1.7.0](../CHANGELOG.md) tracks local Codex sessions in ChatGPT
-for macOS and the CLI, including background tasks and subagents. An idle
-terminal does not keep the Mac awake.
-
-SwiftUI and AppKit. No account, cloud backend, telemetry, or third-party Swift
-package dependencies.
-
-The application UI is currently in Russian. Upgrading from Agent Watch imports
-sleep and recovery preferences without deleting the old settings.
-The installer replaces old hooks while preserving unrelated handlers.
-
 <p align="center">
-  <img src="assets/active-agents.png" alt="drem menu showing Codex, Claude Code and the sleep controls" width="360">
-  <br><sub>The macOS 27 panel with sample local sessions.</sub>
+  <strong>Mac stays awake while agents work.</strong><br>
+  macOS 13+ · Apple Silicon · Russian UI
 </p>
 
-## What it does
+<p align="center">
+  <a href="https://github.com/mrvasil/drem/releases/latest"><strong>Download ↓</strong></a>
+  · <a href="#install">Install</a>
+  · <a href="USAGE.md">Guide</a>
+  · <a href="../README.md">Русский</a>
+</p>
 
-- Distinguishes working, waiting and offline agents.
-- Prevents sleep while at least one agent is working, including with the lid
-  closed after a one-time administrator setup.
-- Adds an independent Away mode that opens the real macOS login screen on lid
-  close while active agents continue behind it.
-- Dims only the built-in display when the lid closes during an active agent
-  session, then restores its previous brightness on opening.
-- Supports manual sessions, timers, battery cutoffs and a global shortcut.
-- Uses one static star: yellow while preventing sleep, system color when off or
-  paused. The panel lists active projects, identifies subagents and shows
-  the current wake reason or timer deadline.
+**drem** is a menu bar app that tracks local Claude Code and Codex tasks. It works with Codex in both the CLI and ChatGPT for macOS. If the parent agent finishes first, drem waits for its subagents. An idle terminal can stay open without keeping your Mac awake.
 
-When the last task finishes, an active manual session can still keep the
-Mac awake according to your lid and lock preferences. Once all wake reasons
-end, macOS resumes its normal sleep policy. Other apps may still hold assertions.
+## When can your Mac sleep?
 
-## Build and install
+<p align="center">
+  <img src="assets/by-task.webp" width="352" alt="Light mode. An active Codex task in Atlas keeps the Mac awake.">
+  <img src="assets/with-timer.webp" width="352" alt="Dark mode. The same task is running alongside a manual timer until 1:53.">
+  <br><em>macOS 27 · Atlas sample project</em>
+</p>
 
-Ready-made releases target **Apple Silicon**. Download the ZIP and checksum from
-the [latest release](https://github.com/mrvasil/drem/releases/latest), move
-`drem.app` to `~/Applications` and follow the bundled `README.txt`.
-The ad-hoc signature may require **Control-click → Open** on first launch; do not
-disable Gatekeeper globally.
+**While agents work.** Enable «Пока работают агенты». The number next to the star
+counts working sessions. A gold star means drem is preventing sleep. Hover over a
+project for its current activity.
 
-Upgrading to 1.7.0? Run `python3 install-hooks.py` from the extracted folder
-to register the new Claude Code subagent hooks.
+**With a timer.** Drag the slider and release to start a timer. Set it for 6 pm
+and your Mac stays awake until 6 even if the agent finishes at 5:40. If the
+agent keeps working until 6:20, drem waits until then. The moon cancels only
+the timer. Select ∞ to keep the manual session running indefinitely.
 
-The app targets macOS 13+. Building requires Git, Python 3.10+ and the macOS 26
-SDK or later. Use full Xcode 26 or later for tests.
+**With the lid closed.** Agent mode requests administrator permission once for
+closed-lid operation. The lock button enables Away mode («Вне дома»). Close
+the lid to lock macOS while agents keep working. Once only the timer remains,
+the separate manual lid setting applies.
+
+<details>
+<summary><strong>Sleep settings, battery cutoff and keyboard shortcut</strong></summary>
+
+<p align="center">
+  <img src="assets/sleep-settings.webp" width="344" alt="Sleep settings, battery cutoff, screen lock and lid options">
+  <img src="assets/control-settings.webp" width="344" alt="Right-click behavior, agent refresh and global shortcut settings">
+</p>
+
+Open the gear and select «Сон» to let the display turn off or set a battery
+cutoff. Under «Управление», refresh the agent list or change the default
+shortcut <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>K</kbd>.
+
+[All wake modes and priorities (RU) →](USAGE.md)
+
+</details>
+
+> [!CAUTION]
+> Keep an awake MacBook on a hard, ventilated surface. Never put it in a bag
+> while sleep prevention is active.
+
+## Install
+
+1. Download the Apple Silicon ZIP and `SHA256SUMS.txt` from the [latest release](https://github.com/mrvasil/drem/releases/latest). Run `shasum -a 256 -c SHA256SUMS.txt` in the download folder.
+2. Quit any running copy of drem. Unzip the archive and move `drem.app` to `~/Applications`.
+3. Run `python3 install-hooks.py` from the extracted folder. Repeat this step when upgrading to [1.7.0](../CHANGELOG.md) to register Claude Code subagent events. Review `/hooks` if Codex asks for approval.
+4. Open drem, click the star in the menu bar and enable **«Пока работают агенты»**.
+
+The app uses an ad-hoc signature and has not been notarized by Apple.
+If macOS blocks the first launch, verify the source and check Privacy & Security
+in System Settings. Leave Gatekeeper enabled.
+
+[Installation and removal (RU)](INSTALLATION.md) · [Troubleshooting (RU)](TROUBLESHOOTING.md)
+
+## How detection works
+
+drem matches agent events with running processes and local logs. Background
+tasks with their own sessions count separately. It reads newly appended log
+entries and checks known processes and files every 15 seconds. For compatible
+Codex CLI daemons, drem also checks session status through a local socket.
+
+**After 15 minutes without confirmed progress**, a session stops preventing sleep.
+This can happen during a long, silent command. New activity renews the hold.
+Set a timer if you expect a long gap between events.
+
+Local logs can contain prompts and responses. drem processes data on your Mac,
+requires no account and sends no data over the network. Keep raw transcripts
+out of bug reports.
+
+[Architecture (RU)](ARCHITECTURE.md) · [What drem reads and stores (RU)](PRIVACY.md)
+
+## Build from source
+
+Use Git, Python 3.10+ and the macOS 26 SDK or later. Full Xcode 26+ is recommended for tests.
 
 ```sh
-xcode-select --install
 git clone https://github.com/mrvasil/drem.git
 cd drem
 make install
 ```
 
-For a private repository, authenticate Git first or use
-`gh repo clone mrvasil/drem`.
+`make install` builds the app, installs it in `~/Applications` and registers
+lifecycle hooks. The installer backs up configuration files before changing
+them. Use `make run` to try the app without modifying agent settings.
 
-This installs `~/Applications/drem.app` and adds lifecycle hooks to the
-Codex and Claude Code configuration, preserving unrelated hooks and creating
-backups. Review Codex hooks through `/hooks` if your version requests approval.
+<details>
+<summary>Checks and packaging</summary>
 
 ```sh
-make run     # Build and launch without installing hooks
-make check   # Repository checks and isolated installer tests
-make test    # Core and Swift Testing suites
-make build   # dist/drem.app
-make package # verified Apple Silicon ZIP and SHA-256 checksum
+make check      # Repository checks and isolated installer tests
+make test       # Core self-test and Swift Testing suites
+make build      # dist/drem.app
+make package    # ZIP, SHA-256 and release notes in dist/release
 ```
 
-Published artifacts target Apple Silicon only. Local and CI builds are ad-hoc
-signed, not notarized Developer ID releases.
+[Contribute](../CONTRIBUTING.md) · [CI builds](https://github.com/mrvasil/drem/actions/workflows/ci.yml)
 
-## Set it and leave it
+</details>
 
-Enable **«Пока работают агенты»** (while agents work) in the panel.
-This enables agent-controlled closed-lid operation and may request an
-administrator password on first setup.
+---
 
-Moving the slider starts a manual timer on release. When both modes are on,
-the Mac stays awake until the timer expires and the last agent finishes.
-The moon cancels only the manual timer. Infinity keeps the manual session on
-until you stop it. Battery protection and manual lid and lock preferences
-still apply. Agent mode takes priority over power and display automation.
+[Changelog](../CHANGELOG.md) · [Report a bug](https://github.com/mrvasil/drem/issues/new/choose) · [Security](../SECURITY.md) · [GPL-3.0-or-later](../LICENSE)
 
-Enable **«Вне дома»** before leaving. It does not own a sleep assertion: with no
-active task or timer the locked Mac follows normal sleep policy. With an active task the
-system stays awake, while the locked display is allowed to turn off. A failed
-lock request is reported instead of being presented as protected.
-
-> [!CAUTION]
-> Keep an awake, closed laptop on a hard, ventilated surface, never in a bag.
-> A separate guard restores the system-wide lid override after a normal quit,
-> force-quit, or app crash. If both processes are killed at once, the persisted
-> recovery flag is checked on the next launch. Brightness control uses
-> dynamically loaded DisplayServices interfaces and is hardware/OS-dependent.
-
-## How it stays quiet
-
-Lifecycle hooks and filesystem events drive updates. Known logs are read
-incrementally. A 15-second watchdog checks known PIDs and appended transcript
-bytes; a full reconciliation runs at startup, on recovery/manual refresh and
-every five minutes. No full-system one-second polling loop or animated panels.
-A session stops preventing sleep after 15 minutes without semantic progress,
-including a long silent model response or command; fresh work renews it.
-
-Codex `/goal` state is read locally from `~/.codex/goals_1.sqlite`. An active
-goal keeps its bound live session working across automatic turn boundaries;
-paused, blocked, limited and completed goals do not. SQLite/WAL filesystem
-events drive updates without another polling loop, and drem never selects the
-goal objective text.
-
-Session identity takes precedence over process presence. Detection depends on
-agent event formats; this is a local observer, not an official provider status API.
-
-## Documentation
-
-- [Installation and removal](INSTALLATION.md)
-- [Modes and priorities](USAGE.md)
-- [Architecture](ARCHITECTURE.md)
-- [Privacy](PRIVACY.md)
-- [Troubleshooting and recovery](TROUBLESHOOTING.md)
-- [Contributing](../CONTRIBUTING.md) and [changelog](../CHANGELOG.md)
-
-Detailed guides are currently in Russian. Bug reports and contributions are
-welcome in Russian or English.
-
-## License
-
-[GPL-3.0-or-later](../LICENSE). Keep Awake includes code adapted from
-[vorssaint-utils](https://github.com/vorssaint/vorssaint-utils);
-see [third-party notices](../THIRD_PARTY_NOTICES.md).
-
-Independent project. Not affiliated with Apple, OpenAI or Anthropic.
+Keep Awake adapts code from [vorssaint-utils](https://github.com/vorssaint/vorssaint-utils).
+[Credits and icon licenses](../THIRD_PARTY_NOTICES.md). Independent project with no affiliation to Apple, OpenAI or Anthropic.
