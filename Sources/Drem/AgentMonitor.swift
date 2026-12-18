@@ -8,8 +8,11 @@ final class AgentMonitor: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var isRefreshing = false
 
-    private let engine = LiveActivityEngine()
-    private let eventPaths = ActivityEventPaths()
+    // Each run owns fresh caches. Comparing the actor identity also rejects
+    // late results after a quick hide and resume, even if revisions overlap.
+    private var engine: LiveActivityEngine?
+    private var discovery: Task<LiveActivityState, Error>?
+    private let home: URL
     private var appliedRevision: UInt64 = 0
     private var recoveryTask: Task<Void, Never>?
     private var livenessTask: Task<Void, Never>?
@@ -19,17 +22,18 @@ final class AgentMonitor: ObservableObject {
     private var processStarts: [Int32: Date] = [:]
     private var wakeObserver: NSObjectProtocol?
     private var pendingPaths = Set<String>()
-    private var hasStarted = false
     private var refreshPending = false
 
-    init(startAutomatically: Bool = true) {
-        guard startAutomatically else { return }
-        Task { @MainActor [weak self] in
-            self?.start()
-        }
+    init(startAutomatically: Bool = true, hiddenMode: Bool = false,
+         home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        self.home = home
+        guard !hiddenMode else { return }
+        engine = LiveActivityEngine(homeDirectory: home)
+        if startAutomatically { start() }
     }
 
     deinit {
+        discovery?.cancel()
         recoveryTask?.cancel()
         livenessTask?.cancel()
         eventTask?.cancel()
@@ -38,18 +42,52 @@ final class AgentMonitor: ObservableObject {
         processSources.values.forEach { $0.cancel() }
     }
 
-    func start() {
-        guard !hasStarted else { return }
-        hasStarted = true
+    func setHiddenMode(_ hidden: Bool) {
+        if !hidden {
+            guard engine == nil else { return }
+            engine = LiveActivityEngine(homeDirectory: home)
+            start()
+            return
+        }
 
-        startFileWatcher()
+        engine = nil
+        discovery?.cancel()
+        discovery = nil
+        recoveryTask?.cancel()
+        livenessTask?.cancel()
+        eventTask?.cancel()
+        recoveryTask = nil
+        livenessTask = nil
+        eventTask = nil
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        wakeObserver = nil
+        watcher?.stop()
+        watcher = nil
+        processSources.values.forEach { $0.cancel() }
+        processSources.removeAll()
+        processStarts.removeAll()
+        pendingPaths.removeAll()
+        appliedRevision = 0
+        refreshPending = false
+        isRefreshing = false
+        errorMessage = nil
+        snapshot = .empty
+    }
+
+    private func start() {
+        guard let engine else { return }
+        startFileWatcher(engine)
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in await self?.refresh() }
+            Task { @MainActor [weak self] in
+                guard self?.engine === engine else { return }
+                await self?.refresh()
+            }
         }
 
         recoveryTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
             await self?.refresh()
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 300_000_000_000)
@@ -68,6 +106,7 @@ final class AgentMonitor: ObservableObject {
     }
 
     func refresh() async {
+        guard let engine, !Task.isCancelled else { return }
         if isRefreshing {
             refreshPending = true
             return
@@ -76,19 +115,23 @@ final class AgentMonitor: ObservableObject {
         repeat {
             refreshPending = false
             do {
-                let state = try await engine.reconcile()
+                let task = Task { try await engine.reconcile() }
+                discovery = task
+                let state = try await task.value
+                guard self.engine === engine else { return }
                 apply(state)
                 errorMessage = nil
             } catch {
+                guard self.engine === engine else { return }
                 errorMessage = error.localizedDescription
             }
+            discovery = nil
         } while refreshPending
 
         isRefreshing = false
     }
 
-    private func startFileWatcher() {
-        let home = FileManager.default.homeDirectoryForCurrentUser
+    private func startFileWatcher(_ engine: LiveActivityEngine) {
         let hookStore = HookStateStore(homeDirectory: home)
         let hookDirectory = hookStore.directoryURL
         try? FileManager.default.createDirectory(
@@ -110,11 +153,12 @@ final class AgentMonitor: ObservableObject {
             return url.path
         }))
 
-        let eventPaths = self.eventPaths
+        let eventPaths = ActivityEventPaths(homeDirectory: home)
         let watcher = FileSystemEventWatcher(paths: paths) { [weak self] paths in
             let paths = paths.filter(eventPaths.contains)
             guard !paths.isEmpty else { return }
             Task { @MainActor [weak self] in
+                guard self?.engine === engine else { return }
                 self?.enqueue(paths: paths)
             }
         }
@@ -138,9 +182,10 @@ final class AgentMonitor: ObservableObject {
     private func consumePendingEvents() async {
         let paths = Array(pendingPaths)
         pendingPaths.removeAll(keepingCapacity: true)
-        guard !paths.isEmpty else { return }
+        guard let engine, !paths.isEmpty else { return }
 
         let state = await engine.handleFileEvents(paths)
+        guard self.engine === engine else { return }
         if state.needsProcessReconciliation {
             await reconcileBeforeRelease(state)
         } else {
@@ -149,7 +194,7 @@ final class AgentMonitor: ObservableObject {
     }
 
     func apply(_ state: LiveActivityState, changedPaths: Set<String>? = nil) {
-        guard state.revision > appliedRevision else { return }
+        guard engine != nil, state.revision > appliedRevision else { return }
         appliedRevision = state.revision
         if snapshot.capturedAt == .distantPast || snapshot.statuses != state.snapshot.statuses {
             snapshot = state.snapshot
@@ -159,6 +204,7 @@ final class AgentMonitor: ObservableObject {
     }
 
     private func syncProcessSources(with processIDs: [Int32], starts: [Int32: Date]) {
+        guard let engine else { return }
         let wanted = Set(processIDs)
 
         let obsolete = processSources.keys.filter { !wanted.contains($0) || processStarts[$0] != starts[$0] }
@@ -176,7 +222,7 @@ final class AgentMonitor: ObservableObject {
             let start = starts[processID]
             source.setEventHandler { [weak self] in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.engine === engine else { return }
                     guard self.processStarts[processID] == start else { return }
                     await self.handleExit(processID, startedAt: start)
                 }
@@ -187,7 +233,9 @@ final class AgentMonitor: ObservableObject {
     }
 
     private func handleExit(_ pid: Int32, startedAt: Date?) async {
+        guard let engine else { return }
         let state = await engine.processExited(pid, startedAt: startedAt)
+        guard self.engine === engine else { return }
         await reconcileBeforeRelease(state)
     }
 
@@ -200,20 +248,25 @@ final class AgentMonitor: ObservableObject {
             refreshPending = true
             return
         }
+        guard let engine else { return }
         await refresh()
+        guard self.engine === engine else { return }
         apply(state) // Only used on scan failure. A newer revision already won on success.
     }
 
     private func removeExitedProcesses() async {
+        guard let engine else { return }
         let exitedProcessIDs = processSources.keys.filter {
             !ProcessLiveness.isAlive($0)
         }
 
         for processID in exitedProcessIDs {
             await handleExit(processID, startedAt: processStarts[processID])
+            guard self.engine === engine else { return }
         }
 
         let state = await engine.watchdog()
+        guard self.engine === engine else { return }
         await reconcileBeforeRelease(state)
     }
 }

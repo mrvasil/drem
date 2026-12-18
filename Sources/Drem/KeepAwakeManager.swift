@@ -9,7 +9,7 @@ import IOKit.ps
 
 @MainActor
 final class KeepAwakeManager: ObservableObject {
-    static let shared = KeepAwakeManager()
+    static let shared = KeepAwakeManager(hookStore: HookStateStore())
 
     enum EndReason {
         case manual
@@ -38,6 +38,37 @@ final class KeepAwakeManager: ObservableObject {
     @Published private(set) var brightnessError: String?
     @Published private(set) var hasWorkingAgent = false
 
+    @Published private(set) var hiddenMode: Bool
+    @Published private(set) var hiddenModeError: String?
+    var onHiddenModeChanged: ((Bool) -> Void)?
+    private let hookStore: HookStateStore?
+
+    func setHiddenMode(_ enabled: Bool) {
+        guard hiddenMode != enabled, !isQuitting else { return }
+        do {
+            try hookStore?.setHiddenMode(enabled)
+        } catch {
+            hiddenModeError = "Не удалось изменить скрытый режим. Проверьте доступ к папке drem."
+            return
+        }
+        hiddenModeError = nil
+        hiddenMode = enabled
+        automationSuppressedUntilConditionsClear = false
+        if enabled {
+            hasWorkingAgent = false
+            if isActive && endDate == nil { deactivate(reason: .manual) }
+        }
+        onHiddenModeChanged?(enabled)
+        syncWithPreferences()
+    }
+
+    var agentModeEnabled: Bool { !hiddenMode && whileAgentsWork }
+
+    func effectiveDuration(_ minutes: Int) -> Int {
+        let duration = KeepAwakePolicy.sanitizedDuration(minutes)
+        return hiddenMode && duration == 0 ? 60 : duration
+    }
+
     @Published var whileAgentsWork: Bool {
         didSet {
             guard whileAgentsWork != oldValue else { return }
@@ -47,7 +78,7 @@ final class KeepAwakeManager: ObservableObject {
             clamshellSetupRetried = false
             syncWithPreferences()
             // Ask while the user is at the switch, not after they close the lid.
-            if whileAgentsWork { applyClamshellPreference() }
+            if agentModeEnabled { applyClamshellPreference() }
         }
     }
 
@@ -113,13 +144,13 @@ final class KeepAwakeManager: ObservableObject {
 
     var agentRequiresWake: Bool {
         KeepAwakeAgentPolicy.requiresWake(
-            enabled: whileAgentsWork,
+            enabled: agentModeEnabled,
             hasWorkingAgent: hasWorkingAgent,
             suppressed: automationSuppressedUntilConditionsClear
         )
     }
 
-    private var clamshellConfigurationRequested: Bool { clamshellPreferred || whileAgentsWork }
+    private var clamshellConfigurationRequested: Bool { clamshellPreferred || agentModeEnabled }
     private var clamshellRequested: Bool {
         KeepAwakeAgentPolicy.requiresClamshell(
             manualPreference: clamshellPreferred, agentRequiresWake: agentRequiresWake
@@ -139,6 +170,7 @@ final class KeepAwakeManager: ObservableObject {
     init(
         defaults: UserDefaults = .standard,
         monitorSystem: Bool = true,
+        hookStore: HookStateStore? = nil,
         clamshellWrite: @escaping (Bool, @escaping (Bool) -> Void) -> Void = KeepAwakeClamshellGuard.setEnabled,
         clamshellRestoreSync: @escaping () -> Bool = KeepAwakeClamshellGuard.restoreSync,
         clamshellConfigured: Bool? = nil,
@@ -148,6 +180,8 @@ final class KeepAwakeManager: ObservableObject {
     ) {
         self.defaults = defaults
         self.monitorSystem = monitorSystem
+        self.hookStore = hookStore
+        hiddenMode = hookStore?.hiddenMode ?? false
         self.clamshellWrite = clamshellWrite
         self.clamshellRestoreSync = clamshellRestoreSync
         self.batterySnapshot = batterySnapshot
@@ -206,13 +240,11 @@ final class KeepAwakeManager: ObservableObject {
                 automationSuppressedUntilConditionsClear = true
             }
             deactivate(reason: .manual)
-        } else if whileAgentsWork && hasWorkingAgent && automationSuppressedUntilConditionsClear {
+        } else if agentModeEnabled && hasWorkingAgent && automationSuppressedUntilConditionsClear {
             automationSuppressedUntilConditionsClear = false
             evaluateAutomation()
         } else {
-            activate(minutes: KeepAwakePolicy.sanitizedDuration(
-                self.defaults.integer(forKey: KeepAwakeDefaultsKey.defaultDuration)
-            ))
+            activate(minutes: effectiveDuration(defaults.integer(forKey: KeepAwakeDefaultsKey.defaultDuration)))
         }
     }
 
@@ -223,7 +255,7 @@ final class KeepAwakeManager: ObservableObject {
     }
 
     func activateOnLaunchIfNeeded() {
-        guard !whileAgentsWork, self.defaults.bool(forKey: KeepAwakeDefaultsKey.autoStart), !isActive else {
+        guard !hiddenMode, !whileAgentsWork, self.defaults.bool(forKey: KeepAwakeDefaultsKey.autoStart), !isActive else {
             return
         }
         activate(
@@ -238,7 +270,7 @@ final class KeepAwakeManager: ObservableObject {
     /// or modifies the default chosen for the next session.
     func changeManualDuration(minutes: Int) {
         guard isActive, sessionTrigger == .manual,
-              KeepAwakePolicy.allowedDurations.contains(minutes) else { return }
+              (!hiddenMode || minutes > 0), KeepAwakePolicy.allowedDurations.contains(minutes) else { return }
         manualDurationMinutes = minutes
         endTimer?.invalidate()
         endTimer = nil
@@ -291,7 +323,7 @@ final class KeepAwakeManager: ObservableObject {
     }
 
     func agentActivityDidChange(hasWorkingAgent: Bool) {
-        guard !isQuitting, self.hasWorkingAgent != hasWorkingAgent else { return }
+        guard !hiddenMode, !isQuitting, self.hasWorkingAgent != hasWorkingAgent else { return }
         self.hasWorkingAgent = hasWorkingAgent
         evaluateAutomation()
     }
@@ -409,10 +441,10 @@ final class KeepAwakeManager: ObservableObject {
     }
 
     func activate(minutes: Int, trigger: SessionTrigger) {
-        guard !isQuitting, !recoveryInProgress else { return }
+        guard !isQuitting, !recoveryInProgress, !hiddenMode || trigger == .manual else { return }
         // An explicit timer and automatic work are independent reasons to
         // keep the same assertions. Only the manual reason owns a deadline.
-        let duration = KeepAwakePolicy.sanitizedDuration(minutes)
+        let duration = effectiveDuration(minutes)
         endTimer?.invalidate()
         endTimer = nil
         lastError = nil
@@ -470,11 +502,11 @@ final class KeepAwakeManager: ObservableObject {
         if monitorSystem {
             syncScreenLockMonitoring()
             setScreenMonitoringEnabled(
-                !whileAgentsWork && self.defaults.bool(forKey: KeepAwakeDefaultsKey.externalDisplay)
+                !hiddenMode && !whileAgentsWork && self.defaults.bool(forKey: KeepAwakeDefaultsKey.externalDisplay)
             )
             setPowerMonitoringEnabled(
-                self.defaults.bool(forKey: KeepAwakeDefaultsKey.connectedToPower)
-                    || whileAgentsWork
+                !hiddenMode && (self.defaults.bool(forKey: KeepAwakeDefaultsKey.connectedToPower)
+                    || whileAgentsWork)
             )
         }
         evaluateAutomation()
@@ -666,6 +698,7 @@ final class KeepAwakeManager: ObservableObject {
     }
 
     private func currentMatchingAutomationConditions() -> Set<KeepAwakeAutomationCondition> {
+        guard !hiddenMode else { return [] }
         let defaults = self.defaults
         let externalDisplayEnabled = !whileAgentsWork && defaults.bool(forKey: KeepAwakeDefaultsKey.externalDisplay)
         let externalDisplayConnected: Bool

@@ -76,9 +76,11 @@ public actor LiveActivityEngine {
     }
 
     public func reconcile() async throws -> LiveActivityState {
+        try Task.checkCancellation()
         discoveryGeneration &+= 1
         let generation = discoveryGeneration
         let detected = try await Task.detached(priority: .utility) { try ProcessScanner().scan() }.value
+        try Task.checkCancellation()
         // A newer reconciliation supersedes a slower discovery.
         if generation != discoveryGeneration, let lastState { return lastState }
         let live = detected.filter { process in
@@ -96,7 +98,7 @@ public actor LiveActivityEngine {
 
     private func checkRuntime(_ state: LiveActivityState, discovery: Bool) async -> LiveActivityState {
         let elapsed = uptime()
-        guard elapsed >= nextRuntimeCheck, !daemonEvidence.isEmpty,
+        guard !Task.isCancelled, elapsed >= nextRuntimeCheck, !daemonEvidence.isEmpty,
               let daemon = processes.first(where: { $0.isManagedDaemon }),
               let started = daemon.startedAt else { return state }
         let now = now()

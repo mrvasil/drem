@@ -57,6 +57,27 @@ public struct HookStateStore: Sendable {
 
     public var directoryURL: URL { stateDirectory }
     public var observedDirectoryURLs: [URL] { [stateDirectory, legacyStateDirectory] }
+    private var pauseFile: URL { stateDirectory.appendingPathComponent(".hidden-mode") }
+    private var resetFile: URL { stateDirectory.appendingPathComponent(".last-pause") }
+
+    /// Shared by the app and standalone executables, even when the app is closed.
+    public var hiddenMode: Bool { fileManager.fileExists(atPath: pauseFile.path) }
+
+    public func setHiddenMode(_ enabled: Bool) throws {
+        try ensureDirectory()
+        let lock = try lockDirectory()
+        defer { close(lock) }
+        guard enabled != hiddenMode else { return }
+        if enabled {
+            try Data().write(to: pauseFile, options: .atomic)
+        } else {
+            // A Stop event may have been skipped while paused. Keep the start
+            // of the pause as a cutoff instead of deleting old hook records.
+            guard rename(pauseFile.path, resetFile.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+    }
 
     public init(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) {
         stateDirectory = homeDirectory
@@ -85,6 +106,8 @@ public struct HookStateStore: Sendable {
         try ensureDirectory()
         let lock = try lockDirectory()
         defer { close(lock) }
+        // The mode can change between receiving stdin and acquiring the lock.
+        guard !hiddenMode else { return }
         let file = stateFile(kind: kind, sessionID: id)
         let previous = readRecord(at: file)
         var resumeState: AgentActivity?
@@ -231,7 +254,9 @@ public struct HookStateStore: Sendable {
             }
             return date
         }
-        return try? decoder.decode(HookStateRecord.self, from: data)
+        guard let record = try? decoder.decode(HookStateRecord.self, from: data) else { return nil }
+        if let cutoff = FileFingerprint(path: resetFile.path), record.updatedAt <= cutoff.modified { return nil }
+        return record
     }
 
     private func ensureDirectory() throws {

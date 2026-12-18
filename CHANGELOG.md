@@ -5,6 +5,16 @@ application bundle.
 
 ## Unreleased
 
+### Added
+
+- Enable Hidden Mode in Settings → Controls («Управление» → «Скрытый режим»)
+  to pause agent tracking, hide active sessions and stop drem hook recording.
+  Only finite timers keep the Mac awake. An existing timer keeps its deadline.
+
+### Fixed
+
+- Keep the Sleep and Controls tabs visible in the macOS settings window.
+
 ## 1.7.0 — 2026-12-16
 
 ### Added

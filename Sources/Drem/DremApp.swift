@@ -39,8 +39,9 @@ final class DremAppDelegate: NSObject, NSApplicationDelegate, UNUserNotification
         DremMigration.migratePreferences()
         KeepAwakePreferences.registerDefaults()
 
-        let monitor = AgentMonitor()
         let keepAwake = KeepAwakeManager.shared
+        let monitor = AgentMonitor(hiddenMode: keepAwake.hiddenMode)
+        keepAwake.onHiddenModeChanged = { [weak monitor] in monitor?.setHiddenMode($0) }
         let lidStateMonitor = LidStateMonitor()
         let awayMode = AwayModeController(keepAwake: keepAwake)
         self.monitor = monitor

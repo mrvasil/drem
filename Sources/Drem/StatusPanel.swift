@@ -79,7 +79,7 @@ struct StatusPanel: View {
             } else {
                 controls
             }
-            if !presentation.state.rows.isEmpty {
+            if !keepAwake.hiddenMode, !presentation.state.rows.isEmpty {
                 VStack(spacing: 9) {
                     ForEach(presentation.state.rows) { row in
                         AgentMenuRow(row: row, diagnostics: { id in
@@ -90,7 +90,7 @@ struct StatusPanel: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 4)
             }
-            if let error = awayMode.lastError ?? keepAwake.lastError ?? keepAwake.brightnessError ?? presentation.errorMessage {
+            if let error = awayMode.lastError ?? keepAwake.lastError ?? keepAwake.brightnessError ?? (keepAwake.hiddenMode ? nil : presentation.errorMessage) {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
                     .font(.callout).foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
@@ -106,7 +106,16 @@ struct StatusPanel: View {
     private var controls: some View {
         VStack(spacing: 10) {
             HStack(spacing: 8) {
-                agentButton
+                if keepAwake.hiddenMode {
+                    Label("Только таймер", systemImage: "eye.slash")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .help("Скрытый режим · Настройки → Управление")
+                } else {
+                    agentButton
+                }
                 Button {
                     keepAwake.awayModeEnabled.toggle()
                     PanelFeedback.perform()

@@ -7,6 +7,12 @@ final class FileSystemEventWatcher {
     private let handler: ([String]) -> Void
     private let queue = DispatchQueue(label: "Drem.FileSystemEvents", qos: .utility)
     private var stream: FSEventStreamRef?
+    // FSEvents may finish a callback after stop(). Keep its context alive
+    // without retaining the watcher or blocking the main queue on teardown.
+    private final class Context {
+        weak var watcher: FileSystemEventWatcher?
+        init(_ watcher: FileSystemEventWatcher) { self.watcher = watcher }
+    }
     private struct FileWatch {
         let identity: UInt64
         let source: DispatchSourceFileSystemObject
@@ -23,11 +29,19 @@ final class FileSystemEventWatcher {
     func start() -> Bool {
         guard stream == nil, !paths.isEmpty else { return stream != nil }
 
+        let ref = Context(self)
+        defer { withExtendedLifetime(ref) {} }
         var context = FSEventStreamContext(
             version: 0,
-            info: Unmanaged.passUnretained(self).toOpaque(),
-            retain: nil,
-            release: nil,
+            info: Unmanaged.passUnretained(ref).toOpaque(),
+            retain: { pointer in
+                guard let pointer else { return nil }
+                _ = Unmanaged<Context>.fromOpaque(pointer).retain()
+                return pointer
+            },
+            release: { pointer in
+                if let pointer { Unmanaged<Context>.fromOpaque(pointer).release() }
+            },
             copyDescription: nil
         )
         let flags = FSEventStreamCreateFlags(
@@ -119,9 +133,7 @@ final class FileSystemEventWatcher {
     private static let callback: FSEventStreamCallback = {
         _, clientInfo, count, eventPaths, flags, _ in
         guard let clientInfo else { return }
-        let watcher = Unmanaged<FileSystemEventWatcher>
-            .fromOpaque(clientInfo)
-            .takeUnretainedValue()
-        watcher.receive(eventPaths: eventPaths, flags: flags, count: count)
+        let context = Unmanaged<Context>.fromOpaque(clientInfo).takeUnretainedValue()
+        context.watcher?.receive(eventPaths: eventPaths, flags: flags, count: count)
     }
 }

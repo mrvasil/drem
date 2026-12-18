@@ -7,7 +7,8 @@ import DremBrand
 import SwiftUI
 
 enum WakeDuration {
-    static let minutes = KeepAwakePolicy.allowedDurations.filter { $0 > 0 } + [0]
+    static let timed = KeepAwakePolicy.allowedDurations.filter { $0 > 0 }
+    static let minutes = timed + [0]
     // nil is off. Zero minutes is the *opposite* end of the slider (unlimited).
     static let stops: [Int?] = [nil] + minutes.map(Optional.some)
 
@@ -34,9 +35,10 @@ struct DurationSlider: View {
     @StateObject private var preview = Preview()
     private var index: Int { preview.index ?? WakeDuration.index(of: awake.manualDurationMinutes) }
     private var value: Int? { WakeDuration.stops[index] }
+    private var lastIndex: Int { awake.hiddenMode ? WakeDuration.timed.count : WakeDuration.minutes.count }
     private var caption: String {
         if preview.index != nil { return WakeDuration.label(value) }
-        if awake.isPausedForScreenLock || (awake.whileAgentsWork && awake.hasWorkingAgent && !awake.isKeepingAwake) {
+        if awake.isPausedForScreenLock || (awake.agentModeEnabled && awake.hasWorkingAgent && !awake.isKeepingAwake) {
             return "Пауза"
         }
         if let end = awake.endDate {
@@ -68,12 +70,17 @@ struct DurationSlider: View {
             HStack(spacing: 7) {
                 endpoint("moon.zzz", "Выключить таймер", minutes: nil)
                 track
-                endpoint("infinity", "Бессрочно", minutes: 0)
+                if awake.hiddenMode {
+                    endpoint("clock", "8 часов", minutes: 480)
+                } else {
+                    endpoint("infinity", "Бессрочно", minutes: 0)
+                }
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .panelGlass(radius: 28)
+        .onChange(of: awake.hiddenMode) { _ in preview.index = nil }
         .onDisappear { preview.index = nil }
     }
 
@@ -104,7 +111,7 @@ struct DurationSlider: View {
     private var trackContent: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
-            let distance = width / CGFloat(WakeDuration.stops.count - 1)
+            let distance = width / CGFloat(lastIndex)
             ZStack(alignment: .leading) {
                 Capsule().fill(ink.opacity(0.2)).frame(height: 4)
                 Capsule().fill(awake.isKeepingAwake ? accent : ink).frame(width: distance * CGFloat(index), height: 4)
@@ -118,12 +125,12 @@ struct DurationSlider: View {
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { drag in
-                    let next = WakeDuration.index(of: WakeDuration.value(at: drag.location.x / max(1, distance)))
+                    let next = WakeDuration.index(of: WakeDuration.value(at: min(CGFloat(lastIndex), drag.location.x / max(1, distance))))
                     if next != index { PanelFeedback.perform(.alignment) }
                     if preview.index != next { preview.index = next }
                 }
                 .onEnded { drag in
-                    let target = WakeDuration.value(at: drag.location.x / max(1, distance))
+                    let target = WakeDuration.value(at: min(CGFloat(lastIndex), drag.location.x / max(1, distance)))
                     preview.index = nil
                     if target != awake.manualDurationMinutes { commit(target, feedback: false) }
                 })
@@ -144,7 +151,7 @@ struct DurationSlider: View {
     }
 
     private func adjust(_ step: Int) {
-        guard WakeDuration.stops.indices.contains(index + step) else { return }
+        guard (0...lastIndex).contains(index + step) else { return }
         commit(WakeDuration.stops[index + step])
     }
 
@@ -154,7 +161,7 @@ struct DurationSlider: View {
                 Button("Выключить таймер") { commit(nil) }
                 Divider()
             }
-            ForEach(WakeDuration.minutes, id: \.self) { minutes in
+            ForEach(awake.hiddenMode ? WakeDuration.timed : WakeDuration.minutes, id: \.self) { minutes in
                 Button { commit(minutes) } label: {
                     if value == minutes { Label(WakeDuration.label(minutes), systemImage: "checkmark") }
                     else { Text(WakeDuration.label(minutes)) }
@@ -228,54 +235,61 @@ struct KeepAwakeSettings: View {
     @StateObject private var selection = Selection()
 
     var body: some View {
-        Group {
+        // This NSHostingController lives in a plain AppKit window without
+        // an NSToolbar. Keep both settings pages reachable in its content.
+        VStack(spacing: 0) {
+            Picker("Раздел настроек", selection: $selection.controls) {
+                Label("Сон", systemImage: "moon").tag(false)
+                Label("Управление", systemImage: "slider.horizontal.3").tag(true)
+            }
+            .labelsHidden()
+            .help("Сон и управление")
+            .pickerStyle(.segmented)
+            .fixedSize()
+            .padding(.top, 8)
             if selection.controls { controlSettings }
             else { sleepSettings }
         }
-        .frame(width: 500, height: 642)
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                Picker("Раздел настроек", selection: $selection.controls) {
-                    Label("Сон", systemImage: "moon").tag(false)
-                    Label("Управление", systemImage: "slider.horizontal.3").tag(true)
-                }
-                .labelsHidden()
-                .help("Сон и управление")
-                .pickerStyle(.segmented)
-                .fixedSize()
-            }
-        }
+        .frame(width: 500, height: 680)
         .onDisappear { if hotkey.isCapturing { hotkey.cancelCapture() } }
     }
 
     private var sleepSettings: some View {
         Form {
             Section("Ручной режим") {
-                Picker(selection: $duration) {
-                    ForEach(WakeDuration.minutes, id: \.self) { value in
+                Picker(selection: Binding(get: { awake.effectiveDuration(duration) }, set: { duration = $0 })) {
+                    ForEach(awake.hiddenMode ? WakeDuration.timed : WakeDuration.minutes, id: \.self) { value in
                         Text(WakeDuration.label(value)).tag(value)
                     }
                 } label: { Label("Длительность", systemImage: "timer") }
                 Toggle(isOn: $displaySleep) { Label("Разрешать дисплею выключаться", systemImage: "display") }
-                Toggle(isOn: $autoStart) { Label("Включать при запуске drem", systemImage: "power") }
+                if !awake.hiddenMode {
+                    Toggle(isOn: $autoStart) { Label("Включать при запуске drem", systemImage: "power") }
+                }
                 Picker(selection: $battery) {
                     Text("Никогда").tag(0)
                     ForEach([5, 10, 15, 20], id: \.self) { Text("\($0)%").tag($0) }
                 } label: { Label("Отключать при заряде", systemImage: "battery.25") }
             }
             Section {
-                Toggle(isOn: PanelFeedback.toggle($awake.whileAgentsWork)) { Label("Пока работают агенты", systemImage: "sparkles") }
-                    .disabled(awake.clamshellSetupInProgress)
+                if !awake.hiddenMode {
+                    Toggle(isOn: PanelFeedback.toggle($awake.whileAgentsWork)) { Label("Пока работают агенты", systemImage: "sparkles") }
+                        .disabled(awake.clamshellSetupInProgress)
+                }
                 Toggle(isOn: PanelFeedback.toggle($awake.awayModeEnabled)) { Label("Вне дома", systemImage: "lock") }
-                Toggle(isOn: $power) { Label("При подключённом питании", systemImage: "powerplug") }
-                    .onChange(of: power) { _ in awake.automationPreferencesDidChange() }
-                    .disabled(awake.whileAgentsWork)
-                Toggle(isOn: $externalDisplay) { Label("С внешним дисплеем", systemImage: "display.2") }
-                    .onChange(of: externalDisplay) { _ in awake.automationPreferencesDidChange() }
-                    .disabled(awake.whileAgentsWork)
+                if !awake.hiddenMode {
+                    Toggle(isOn: $power) { Label("При подключённом питании", systemImage: "powerplug") }
+                        .onChange(of: power) { _ in awake.automationPreferencesDidChange() }
+                        .disabled(awake.whileAgentsWork)
+                    Toggle(isOn: $externalDisplay) { Label("С внешним дисплеем", systemImage: "display.2") }
+                        .onChange(of: externalDisplay) { _ in awake.automationPreferencesDidChange() }
+                        .disabled(awake.whileAgentsWork)
+                }
                 Toggle(isOn: $pauseLocked) { Label("Пауза при блокировке Mac", systemImage: "moon") }
-            } header: { Text("Автоматическое включение") } footer: {
-                Text("Таймер и режим агентов работают одновременно. «Вне дома» блокирует Mac при закрытии крышки.")
+            } header: { Text(awake.hiddenMode ? "Блокировка" : "Автоматическое включение") } footer: {
+                Text(awake.hiddenMode
+                    ? "«Вне дома» блокирует Mac при закрытии крышки."
+                    : "Таймер и режим агентов работают одновременно. «Вне дома» блокирует Mac при закрытии крышки.")
             }
             Section {
                 Toggle(isOn: $awake.clamshellPreferred) { Label("Не спать с закрытой крышкой", systemImage: "laptopcomputer") }
@@ -284,7 +298,7 @@ struct KeepAwakeSettings: View {
                     Button("Удалить системное разрешение…") { awake.removeClamshellPermission() }
                         .disabled(awake.clamshellSetupInProgress)
                 }
-            } header: { Text("Крышка в остальных режимах") } footer: { Text(clamshellCaption) }
+            } header: { Text(awake.hiddenMode ? "Крышка" : "Крышка в остальных режимах") } footer: { Text(clamshellCaption) }
             if let error = awayMode.lastError ?? awake.lastError ?? awake.brightnessError {
                 Text(error).foregroundStyle(.red)
             }
@@ -295,18 +309,28 @@ struct KeepAwakeSettings: View {
             Section("Строка меню") {
                 Toggle(isOn: $rightClick) { Label("Правый клик переключает режим сна", systemImage: "cursorarrow.click.2") }
             }
-            Section("Агенты") {
-                LabeledContent {
-                    Button(action: refresh) {
-                        Label(presentation.isRefreshing ? "Проверка…" : "Обновить", systemImage: "arrow.clockwise")
-                    }
-                    .disabled(presentation.isRefreshing)
-                    .help("Повторно проверить процессы и журналы агентов")
-                    .keyboardShortcut("r", modifiers: .command)
-                } label: {
-                    Label("Активных задач: \(presentation.state.workingCount)", systemImage: "sparkles")
+            Section {
+                Toggle(isOn: PanelFeedback.toggle(Binding(
+                    get: { awake.hiddenMode }, set: awake.setHiddenMode
+                ))) {
+                    Label("Скрытый режим", systemImage: "eye.slash")
                 }
-                if let error = presentation.errorMessage { Text(error).foregroundStyle(.red) }
+                if let error = awake.hiddenModeError { Text(error).foregroundStyle(.red) }
+                if !awake.hiddenMode {
+                    LabeledContent {
+                        Button(action: refresh) {
+                            Label(presentation.isRefreshing ? "Проверка…" : "Обновить", systemImage: "arrow.clockwise")
+                        }
+                        .disabled(presentation.isRefreshing)
+                        .help("Повторно проверить процессы и журналы агентов")
+                        .keyboardShortcut("r", modifiers: .command)
+                    } label: {
+                        Label("Активных задач: \(presentation.state.workingCount)", systemImage: "sparkles")
+                    }
+                    if let error = presentation.errorMessage { Text(error).foregroundStyle(.red) }
+                }
+            } footer: {
+                Text("В скрытом режиме drem не отслеживает агентов и удерживает Mac от сна только по таймеру.")
             }
             Section("Горячая клавиша") {
                 Toggle(isOn: $hotkeyEnabled) { Label("Глобальная клавиша", systemImage: "keyboard") }

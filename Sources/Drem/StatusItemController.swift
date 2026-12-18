@@ -106,7 +106,7 @@ final class StatusItemController: NSObject, NSWindowDelegate {
         let appItem = NSMenuItem()
         appItem.submenu = appMenu
         main.addItem(appItem)
-        let show = NSMenuItem(title: "Показать агентов", action: #selector(openPopover), keyEquivalent: "1")
+        let show = NSMenuItem(title: "Открыть drem", action: #selector(openPopover), keyEquivalent: "1")
         show.target = self
         appMenu.addItem(show)
         let settings = NSMenuItem(title: "Настройки…", action: #selector(showSettings), keyEquivalent: ",")
@@ -138,10 +138,9 @@ final class StatusItemController: NSObject, NSWindowDelegate {
             window.title = "Настройки drem"
             window.styleMask = [.titled, .closable, .miniaturizable]
             window.titleVisibility = .hidden
-            window.toolbarStyle = .unified
             window.isReleasedWhenClosed = false
             window.delegate = self
-            window.setContentSize(NSSize(width: 500, height: 642))
+            window.setContentSize(host.view.fittingSize)
             window.center()
             settingsWindow = window
         }
@@ -167,6 +166,12 @@ final class StatusItemController: NSObject, NSWindowDelegate {
             .store(in: &cancellables)
 
         keepAwake.$isActive
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refresh() }
+            .store(in: &cancellables)
+
+        keepAwake.$hiddenMode
+            .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.refresh() }
             .store(in: &cancellables)
@@ -239,7 +244,7 @@ final class StatusItemController: NSObject, NSWindowDelegate {
             ("15 минут", 15), ("30 минут", 30), ("1 час", 60),
             ("2 часа", 120), ("4 часа", 240), ("8 часов", 480),
             ("Бессрочно", 0),
-        ] {
+        ] where !keepAwake.hiddenMode || minutes > 0 {
             let item = NSMenuItem(
                 title: title,
                 action: #selector(activateForDuration(_:)),
@@ -263,14 +268,16 @@ final class StatusItemController: NSObject, NSWindowDelegate {
         openItem.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
         openItem.target = self
         menu.addItem(openItem)
-        let refreshItem = NSMenuItem(
-            title: "Обновить агентов",
-            action: #selector(refreshAgents),
-            keyEquivalent: ""
-        )
-        refreshItem.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
-        refreshItem.target = self
-        menu.addItem(refreshItem)
+        if !keepAwake.hiddenMode {
+            let refreshItem = NSMenuItem(
+                title: "Обновить агентов",
+                action: #selector(refreshAgents),
+                keyEquivalent: ""
+            )
+            refreshItem.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
+            refreshItem.target = self
+            menu.addItem(refreshItem)
+        }
 
         let settingsItem = NSMenuItem(title: "Настройки…", action: #selector(showSettings), keyEquivalent: ",")
         settingsItem.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
@@ -333,20 +340,25 @@ final class StatusItemController: NSObject, NSWindowDelegate {
     }
 
     private var menuTitle: String {
+        guard !keepAwake.hiddenMode else { return "" }
         let working = monitor.snapshot.workingCount
         return working > 0 ? "\(working)" : ""
     }
 
     private var tooltip: String {
         var lines: [String] = []
-        let working = monitor.snapshot.workingCount
-        lines.append(working == 0 ? "Агенты сейчас не работают" : "Работают агенты: \(working)")
+        if keepAwake.hiddenMode {
+            lines.append("Только таймер")
+        } else {
+            let working = monitor.snapshot.workingCount
+            lines.append(working == 0 ? "Агенты сейчас не работают" : "Работают агенты: \(working)")
+        }
         if keepAwake.isPausedForScreenLock {
             lines.append("Удержание сна приостановлено")
         } else if keepAwake.isActive {
             if let end = keepAwake.endDate {
                 lines.append("Таймер до \(end.formatted(date: .omitted, time: .shortened))")
-                if keepAwake.whileAgentsWork { lines.append("После таймера — пока работают агенты") }
+                if keepAwake.agentModeEnabled { lines.append("После таймера — пока работают агенты") }
             } else {
                 lines.append(keepAwake.sessionTrigger == .automation
                     ? "Mac не уснёт, пока действует автоматический режим"
